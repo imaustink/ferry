@@ -19,9 +19,14 @@ else
   git -C "$src" checkout -- . 2>/dev/null || true
 fi
 
+# The overlay mirrors upstream's layout, but not every path it carries exists
+# upstream -- cmd/ferry-proxyd is ferry's own. install does not create the
+# directory, so a clean clone failed here and only a tree that had been worked in
+# by hand ever built.
 echo "==> applying overlay"
 (cd "$here/patches/kubelet" && find . -name '*.go' -print0) \
   | while IFS= read -r -d '' f; do
+      install -d "$(dirname "$src/$f")"
       install -m 0644 "$here/patches/kubelet/$f" "$src/$f"
       echo "    + ${f#./}"
     done
@@ -46,6 +51,34 @@ for f in pkg/kubelet/cadvisor/cadvisor_unsupported.go \
     echo "    ~ $f"
   fi
 done
+
+# kube-proxy's nftables proxier is gated to linux by build tag, but what ferry
+# wants from it is the rule *generation*, which is portable: it talks to a
+# knftables.Interface, and knftables ships a Fake that records a transaction and
+# can Dump() it. So the tag is widened and ferry_backend_darwin.go supplies the
+# fake in place of the kernel. Only proxier.go moves -- the conntrack package
+# stays linux-only, with ferry_conntrack_darwin.go standing in for it, because
+# macOS genuinely has no connection table.
+#
+# Without this ferry-proxyd cannot be built at all, and Services do not route.
+echo "==> widening kube-proxy's nftables proxier to darwin"
+proxier="$src/pkg/proxy/nftables/proxier.go"
+if [ -f "$proxier" ]; then
+  sed -i '' \
+    -e 's|^//go:build linux$|//go:build linux \|\| darwin|' \
+    -e 's|^// +build linux$|// +build linux darwin|' \
+    "$proxier"
+  # The one seam. Upstream reaches straight for the host's nft; ferry needs that
+  # choice to depend on the platform, so it goes through a build-tagged helper
+  # that returns the real kernel on Linux and knftables' recording Fake on
+  # darwin. Everything else in proxier.go is untouched.
+  sed -i '' \
+    -e 's|nft, err := getNFTablesInterface(ipFamily)|nft, err := ferryNFTablesInterface(ipFamily)|' \
+    "$proxier"
+  echo "    ~ pkg/proxy/nftables/proxier.go"
+  grep -q 'ferryNFTablesInterface(ipFamily)' "$proxier" \
+    || { echo "    !! the nftables seam did not apply; ferry-proxyd will not work" >&2; exit 1; }
+fi
 
 # Static pod file watching is gated to linux purely by build tag; the code
 # underneath is fsnotify, which supports darwin via kqueue and uses no
