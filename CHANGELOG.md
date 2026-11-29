@@ -7,6 +7,16 @@ From v1.0.0, what may and may not change between releases is in
 
 ## Unreleased
 
+### Added
+
+- **`ferry image build --platform` builds multi-platform images.** Give it
+  platforms the way `docker buildx` takes them, for example
+  `--platform linux/amd64,linux/arm64`, to get one image index with a manifest
+  for each. Architectures other than arm64 build under emulation in the builder,
+  with nothing extra to install. The cluster loads the `linux/arm64` manifest,
+  and `--export` writes the whole index. A list without `linux/arm64` needs
+  `--no-load`. `--platform darwin/arm64` is the same as `--os darwin`.
+
 ### Fixed
 
 - **`ferry up --help` prints help instead of starting the cluster.** `ferry up`

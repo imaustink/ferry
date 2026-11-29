@@ -191,6 +191,25 @@ keep. Docker Desktop's VM occupies 1,741 MiB before it has built anything.
 `ferry image build --stop` ends it. Measured in
 [experiment 25](experiments/25-build-without-docker/FINDINGS.md).
 
+For an image that also has to run somewhere other than Apple silicon, name the
+platforms the way `docker buildx` does:
+
+```sh
+ferry image build --platform linux/amd64,linux/arm64 -t myapp:dev .
+ferry image build --platform linux/amd64 --no-load --export myapp-amd64.tar .
+```
+
+buildkit builds each platform into one image index. The builder VM is arm64,
+so `RUN` steps for any other architecture run under the QEMU emulators the
+buildkit image ships. Nothing is installed for that, but those steps are
+several times slower than native ones. The cluster loads the `linux/arm64`
+manifest, and `ferry-registry` keeps the whole index. A build with no
+`linux/arm64` manifest has nothing to run here, so it is refused unless it
+says `--no-load`, usually alongside `--export`.
+`--platform darwin/arm64` is the same as `--os darwin`
+([docs/RUNTIMES.md](docs/RUNTIMES.md#building-the-image)). A linux and a darwin
+image come from different Dockerfiles, so they are separate builds.
+
 ### Addons
 
 ```sh

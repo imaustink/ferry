@@ -781,6 +781,35 @@ contains "a darwin build refuses to run on ferry-cri, which is Linux" \
   "$(sed -n '/^ferry_image_build_darwin()/,/^}/p' "$repo/ferry")" "ferry-registry"
 echo
 
+printf '\033[1m%s\033[0m\n' "ferry image build --platform builds a multi-platform image"
+# Every case here is refused before the builder is reached, so none of them
+# builds anything even with a cluster up; the build itself is buildkit's.
+contains "the help offers --platform" "$build_help" "--platform"
+plat_ctx="$sandbox/plat-ctx"; mkdir -p "$plat_ctx"; printf 'FROM alpine\n' > "$plat_ctx/Dockerfile"
+plat() { plat_out="$("$repo/ferry" image build "$@" "$plat_ctx" 2>&1)"; plat_rc=$?; }
+plat --platform linux/amd64
+is "a build with nothing for linux/arm64 is refused when it would be loaded" "$plat_rc" 2
+contains "  and it says how to build for elsewhere only" "$plat_out" "--no-load --export"
+plat --platform amd64
+is "a platform without an os is refused" "$plat_rc" 2
+plat --platform windows/amd64
+is "an os ferry cannot build is refused" "$plat_rc" 2
+plat --platform darwin/amd64
+is "darwin is darwin/arm64 only" "$plat_rc" 2
+plat --platform linux/arm64,darwin/arm64
+is "linux and darwin in one build are refused" "$plat_rc" 2
+contains "  and it says to build each" "$plat_out" "--os darwin -f"
+plat --platform linux/arm64 --os darwin
+is "a --platform that contradicts --os is refused" "$plat_rc" 2
+plat --platform ,
+is "an empty --platform is refused" "$plat_rc" 2
+build_fn="$(sed -n '/^cmd_image_build()/,/^}/p' "$repo/ferry")"
+contains "the list reaches buildkit as its platform option" "$build_fn" '--opt "platform=$platform_csv"'
+contains "darwin/arm64 is the darwin build" "$build_fn" 'darwin/arm64) platform_darwin=1'
+contains "ferry-cri still loads linux/arm64 out of a multi-platform index" \
+  "$(cat "$repo/ferry-cri/Sources/ferry-cri/ImageLayout.swift")" 'guard platform == NodeLayout.platform else { return nil }'
+echo
+
 printf '\033[1m%s\033[0m\n' "macOS pods run on this Mac's own node (no machines)"
 # A ferry-macos-vm pod is a VM sandbox booted by ferry-cri on the host node, not
 # a provisioned Machine: handler ferry-macos-vm, scheduled to vm-per-pod, no macOS
