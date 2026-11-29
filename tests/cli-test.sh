@@ -782,11 +782,12 @@ contains "a darwin build refuses to run on ferry-cri, which is Linux" \
 echo
 
 printf '\033[1m%s\033[0m\n' "ferry image build --platform builds a multi-platform image"
-# Every case here is refused before the builder is reached, so none of them
-# builds anything even with a cluster up; the build itself is buildkit's.
+# The socket points nowhere, so an accepted list stops at "ferry is not up"
+# (rc 1) and a refused one before it (rc 2): nothing builds, even with a
+# cluster up. The build itself is buildkit's.
 contains "the help offers --platform" "$build_help" "--platform"
 plat_ctx="$sandbox/plat-ctx"; mkdir -p "$plat_ctx"; printf 'FROM alpine\n' > "$plat_ctx/Dockerfile"
-plat() { plat_out="$("$repo/ferry" image build "$@" "$plat_ctx" 2>&1)"; plat_rc=$?; }
+plat() { plat_out="$(FERRY_EXEC_SOCK="$sandbox/no-such.sock" "$repo/ferry" image build "$@" "$plat_ctx" 2>&1)"; plat_rc=$?; }
 plat --platform linux/amd64
 is "a build with nothing for linux/arm64 is refused when it would be loaded" "$plat_rc" 2
 contains "  and it says how to build for elsewhere only" "$plat_out" "--no-load --export"
@@ -803,9 +804,18 @@ plat --platform linux/arm64 --os darwin
 is "a --platform that contradicts --os is refused" "$plat_rc" 2
 plat --platform ,
 is "an empty --platform is refused" "$plat_rc" 2
+plat --platform darwin/arm64 --os linux
+is "darwin/arm64 is a darwin build" "$plat_rc" 2
+contains "  so it contradicts --os linux" "$plat_out" "is a darwin build, but --os says linux"
+plat --platform linux/amd64,linux/arm64
+is "a list with linux/arm64 is accepted" "$plat_rc" 1
+contains "  and stops only because ferry is not up" "$plat_out" "ferry is not up"
+plat --platform linux/amd64 --no-load
+is "an amd64-only build is accepted with --no-load" "$plat_rc" 1
+plat --platform linux/amd64 --platform=linux/arm64/v8
+is "a repeated --platform is accepted, in either spelling" "$plat_rc" 1
 build_fn="$(sed -n '/^cmd_image_build()/,/^}/p' "$repo/ferry")"
 contains "the list reaches buildkit as its platform option" "$build_fn" '--opt "platform=$platform_csv"'
-contains "darwin/arm64 is the darwin build" "$build_fn" 'darwin/arm64) platform_darwin=1'
 contains "ferry-cri still loads linux/arm64 out of a multi-platform index" \
   "$(cat "$repo/ferry-cri/Sources/ferry-cri/ImageLayout.swift")" 'guard platform == NodeLayout.platform else { return nil }'
 echo
