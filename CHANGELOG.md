@@ -5,7 +5,9 @@ described in their [GitHub release notes](https://github.com/imaustink/ferry/rel
 From v1.0.0, what may and may not change between releases is in
 [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
 
-## Unreleased
+## v1.1.0
+
+Kubernetes v1.37.0, control plane v1.37.0, etcd v3.6.5.
 
 ### Added
 
