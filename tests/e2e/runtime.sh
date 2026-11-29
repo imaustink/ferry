@@ -423,8 +423,8 @@ contains "  warns it is process-crash" "$out" "durability: process-crash"
 is "  and remembers it" "$("$ferry" config get durability)" process-crash
 is "  etcd without fsync" "$(etcd_nofsync)" 1
 contains "  machines back, from the kept config" "$out" "machines reconciling"
-is "  both classes back after the purge" "$(kubectl get runtimeclass -o name | sort | tr '\n' ' ')" \
-  "runtimeclass.node.k8s.io/ferry-shared runtimeclass.node.k8s.io/ferry-vm "
+is "  every class back after the purge" "$(kubectl get runtimeclass -o name | sort | tr '\n' ' ')" \
+  "runtimeclass.node.k8s.io/ferry-macos-vm runtimeclass.node.k8s.io/ferry-shared runtimeclass.node.k8s.io/ferry-vm "
 is "  and the default as the file has it" "$(cm_value defaultRuntime)" none
 out="$("$ferry" up --fast 2>&1)"; rc=$?
 is "up --fast on the running process-crash cluster" "$rc" 0
