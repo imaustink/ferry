@@ -109,22 +109,43 @@ fi
 
 ferry_profile() {
   [ -n "${FERRY_PROFILE:-}" ] && { echo "$FERRY_PROFILE"; return; }
-  local common top
+  local common top toplevel worktree_name
   common="$(git -C "$here" rev-parse --git-common-dir 2>/dev/null)"
   top="$(git -C "$here" rev-parse --git-dir 2>/dev/null)"
-  # Not a checkout at all, which is what an installed release is. There is one
-  # of those per Mac and it is the cluster people mean, so it is "default" --
-  # the same ports, state directory and pod network a main checkout gets.
+  toplevel="$(git -C "$here" rev-parse --show-toplevel 2>/dev/null)"
+  worktree_name="$(basename "$here" | tr -c 'a-zA-Z0-9_-' '-' | sed 's/-*$//' | cut -c1-24)"
+  # Not a checkout of ferry, which is what an installed release is. There is
+  # one of those per Mac and it is the cluster people mean, so it is "default"
+  # -- the same ports, state directory and pod network a main checkout gets.
   #
   # Without this the release directory's own name became the profile:
   # ~/.ferry-dist/versions/ferry-v0.1.0 reads as a worktree called
   # "ferry-v0-1-0", on shifted ports and its own pod CIDR. Every upgrade would
   # then have been a different cluster, and the old one's etcd would still be
   # sitting in ~/.ferry-ferry-v0-1-0 holding the workload.
-  [ -z "$common" ] && { echo default; return; }
+  #
+  # Being inside *a* git repository is not being a checkout of ferry: ferry's
+  # own checkout has this script at its top level. Homebrew's prefix is a git
+  # checkout of Homebrew, so .../opt/ferry/libexec sits inside one, and asked
+  # through the opt/ symlink into Cellar/, git answers its common dir relative
+  # and its git dir absolute -- different strings -- so every Homebrew install
+  # read as a worktree named "libexec".
+  if [ -z "$toplevel" ] \
+     || [ "$(cd "$toplevel" 2>/dev/null && pwd -P)" != "$(cd "$here" && pwd -P)" ]; then
+    # A cluster made under that wrong name keeps it, for the same reason a
+    # release's directory must not become the name: moving it to "default"
+    # would be a new, empty cluster on other ports and another pod network,
+    # with the old one's data left behind. Only a name the old reading could
+    # have given, and only while that cluster's state is there.
+    if [ -n "$common" ] && [ "$common" != "$top" ] && [ -n "$worktree_name" ] \
+       && [ -f "$HOME/.ferry-$worktree_name/admin.conf" ]; then
+      echo "$worktree_name"; return
+    fi
+    echo default; return
+  fi
   # In the main checkout these are the same directory; in a worktree they differ.
   if [ "$common" = "$top" ]; then echo default; return; fi
-  basename "$here" | tr -c 'a-zA-Z0-9_-' '-' | sed 's/-*$//' | cut -c1-24
+  echo "$worktree_name"
 }
 PROFILE="$(ferry_profile)"
 
