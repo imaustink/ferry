@@ -940,6 +940,42 @@ contains "a running profile is refused" "$(pferry profile rm busy --yes)" "busy 
 is "  and left in place" "$([ -d "$pf/.ferry-busy" ] && echo kept)" kept
 echo
 
+printf '\033[1m%s\033[0m\n' "an installed release is the default cluster, even inside another git repository"
+# Homebrew's prefix is a git checkout of Homebrew. The formula installs ferry
+# at <prefix>/Cellar/ferry/<version>/libexec and runs it through the
+# <prefix>/opt/ferry symlink. Asked from there, git answers the common dir
+# relative (../../../../.git) and the git dir absolute, and ferry read the
+# mismatch as a linked worktree named "libexec": every Homebrew install was a
+# profile of that name, on shifted ports.
+gx() { git -c user.name=t -c user.email=t@t -c init.defaultBranch=main "$@" >/dev/null 2>&1; }
+brew_prefix="$sandbox/brew-prefix"; brew_home="$sandbox/brew-home"
+mkdir -p "$brew_prefix/Cellar/ferry/9.9.9/libexec/lib" "$brew_prefix/opt" "$brew_home"
+ln -s ../Cellar/ferry/9.9.9 "$brew_prefix/opt/ferry"
+gx init "$brew_prefix"; touch "$brew_prefix/README"; gx -C "$brew_prefix" add README; gx -C "$brew_prefix" commit -m init
+cp "$repo/ferry" "$brew_prefix/opt/ferry/libexec/ferry"; cp "$repo"/lib/*.sh "$brew_prefix/opt/ferry/libexec/lib/"
+bferry() { env -u FERRY_PROFILE HOME="$brew_home" "$brew_prefix/opt/ferry/libexec/ferry" "$@" 2>&1; }
+contains "a release inside Homebrew's repository is the default profile" "$(bferry profile)" "profile default"
+contains "  with the default state directory" "$(bferry profile)" "$brew_home/.ferry"
+mkdir -p "$brew_home/.ferry-libexec"; echo x > "$brew_home/.ferry-libexec/admin.conf"
+contains "a cluster made under the old name keeps it, so an upgrade does not orphan it" \
+  "$(bferry profile)" "profile libexec"
+rm -rf "$brew_home/.ferry-libexec"
+mkdir -p "$brew_home/.ferry-libexec"; echo worker > "$brew_home/.ferry-libexec/role"
+contains "  and so does a worker that joined under it, which has no admin.conf" \
+  "$(bferry profile)" "profile libexec"
+rm -rf "$brew_home/.ferry-libexec"
+contains "  and once that cluster is removed, the release is default again" "$(bferry profile)" "profile default"
+# ferry's own checkout and its worktrees are unchanged: default, and the
+# worktree's directory name.
+co="$sandbox/ferry-co"; mkdir -p "$co/lib"
+gx init "$co"; cp "$repo/ferry" "$co/ferry"; cp "$repo"/lib/*.sh "$co/lib/"
+gx -C "$co" add -A; gx -C "$co" commit -m init
+gx -C "$co" worktree add "$sandbox/my-feature" -b my-feature
+coferry() { env -u FERRY_PROFILE HOME="$brew_home" "$@" profile 2>&1; }
+contains "ferry's main checkout is the default profile" "$(coferry "$co/ferry")" "profile default"
+contains "a linked worktree of it is named for its directory" "$(coferry "$sandbox/my-feature/ferry")" "profile my-feature"
+echo
+
 # --- update notice -----------------------------------------------------------
 printf '\033[1m%s\033[0m\n' "a newer release is mentioned, and only then"
 newer="$(sed -n '/^ferry_version_newer() {/,/^}/p' "$repo/ferry")"

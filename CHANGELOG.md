@@ -5,6 +5,19 @@ described in their [GitHub release notes](https://github.com/imaustink/ferry/rel
 From v1.0.0, what may and may not change between releases is in
 [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
 
+## Unreleased
+
+### Fixed
+
+- **A Homebrew install is the default cluster.** Homebrew's prefix is itself a
+  git repository, and ferry took its install directory for a worktree. That made
+  every Homebrew install a profile named `libexec`, with its own ports, state
+  directory (`~/.ferry-libexec`) and kubectl context (`ferry-libexec`), instead
+  of `default` like an installer-script install. A new Homebrew install is now
+  `default`. An existing `libexec` cluster keeps its name, so upgrading does not
+  leave it behind. To move it to `default`, which starts an empty cluster, run
+  `ferry down`, then `ferry profile rm libexec`, then `ferry up`.
+
 ## v1.1.0
 
 Kubernetes v1.37.0, control plane v1.37.0, etcd v3.6.5.
