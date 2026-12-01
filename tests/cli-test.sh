@@ -960,6 +960,10 @@ mkdir -p "$brew_home/.ferry-libexec"; echo x > "$brew_home/.ferry-libexec/admin.
 contains "a cluster made under the old name keeps it, so an upgrade does not orphan it" \
   "$(bferry profile)" "profile libexec"
 rm -rf "$brew_home/.ferry-libexec"
+mkdir -p "$brew_home/.ferry-libexec"; echo worker > "$brew_home/.ferry-libexec/role"
+contains "  and so does a worker that joined under it, which has no admin.conf" \
+  "$(bferry profile)" "profile libexec"
+rm -rf "$brew_home/.ferry-libexec"
 contains "  and once that cluster is removed, the release is default again" "$(bferry profile)" "profile default"
 # ferry's own checkout and its worktrees are unchanged: default, and the
 # worktree's directory name.

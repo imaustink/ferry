@@ -136,9 +136,11 @@ ferry_profile() {
     # release's directory must not become the name: moving it to "default"
     # would be a new, empty cluster on other ports and another pod network,
     # with the old one's data left behind. Only a name the old reading could
-    # have given, and only while that cluster's state is there.
+    # have given, and only while that cluster's state directory is there. The
+    # directory, not admin.conf: a Mac that joined a cluster as a worker has
+    # only its role there, and is just as orphaned by a rename.
     if [ -n "$common" ] && [ "$common" != "$top" ] && [ -n "$worktree_name" ] \
-       && [ -f "$HOME/.ferry-$worktree_name/admin.conf" ]; then
+       && [ -d "$HOME/.ferry-$worktree_name" ]; then
       echo "$worktree_name"; return
     fi
     echo default; return
