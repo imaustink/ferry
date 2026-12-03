@@ -67,7 +67,15 @@ final class PodSwitch: @unchecked Sendable {
         self.ownEndpoint = endpoint
         if relayPort > 0 { startRelay() }
         if let peersFile { watchPeers(file: peersFile) }
+        if let vtep = FlannelVTEP.fromEnvironment() {
+            self.vtep = vtep
+            vtep.start(on: self)
+        }
     }
+
+    /// A flannel VXLAN endpoint, when this node joined a flannel cluster
+    /// (experiment 44).
+    private var vtep: FlannelVTEP?
 
     private let ownEndpoint: String?
 
@@ -136,6 +144,10 @@ final class PodSwitch: @unchecked Sendable {
             guard n >= 14 else { continue }
             let frame = Data(buffer[0..<n])
             learnIP(frame)
+            if let vtep, vtep.egress(frame, reply: { self.write($0, to: port.fd) }) {
+                learn(source: mac(frame, at: 6), from: port.podID)
+                continue
+            }
             // A macOS pod's Service traffic (to the virtual gateway) is DNATed
             // here; its ARP for the gateway is answered here; everything else --
             // pod-to-pod -- falls through to normal L2 switching.
@@ -289,6 +301,20 @@ final class PodSwitch: @unchecked Sendable {
                 }
             }
         }
+    }
+
+    /// A frame unwrapped from VXLAN, addressed to this node's VTEP. It is for a
+    /// pod here, so it is given that pod's MAC. A pod not heard from yet is
+    /// asked for its address and this frame dropped; the sender retransmits.
+    func deliverFromVTEP(_ frame: Data, vtep: FlannelVTEP) {
+        guard var inner = Optional(frame), let dst = dstIPv4(inner) else { return }
+        guard let m = macForIP(dst) else {
+            arpFor(dst, senderIP: u32be(inner, 26), senderMAC: vtep.mac)
+            return
+        }
+        setDstMAC(&inner, m)
+        for i in 0..<6 { inner[inner.startIndex + 6 + i] = vtep.mac[i] }
+        deliver(inner, destination: m, cameFromPeer: "flannel")
     }
 
     func addPeer(_ target: String) {

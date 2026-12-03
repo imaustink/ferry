@@ -87,7 +87,15 @@ for v in $(tar -xOzf "$tarball" "ferry-$version/VERSION" 2>/dev/null | sed -n 's
   [ -f "$k" ] && [ -f "$k.sha256" ] || die "VERSION offers Kubernetes $v but $k is missing -- rebuild with release/build.sh"
   assets+=("$k" "$k.sha256")
 done
-ok "${#assets[@]} assets, Kubernetes $(( ${#assets[@]} / 2 )) version(s)"
+k8s_count=$(( ${#assets[@]} / 2 ))
+# And each k3s agent it offers, by the same rule.
+agent_count=0
+for m in $(tar -xOzf "$tarball" "ferry-$version/VERSION" 2>/dev/null | sed -n 's/^k3s-agents=//p'); do
+  a="$out/ferry-$version-k3s-agent-$m-darwin-arm64.tar.gz"
+  [ -f "$a" ] && [ -f "$a.sha256" ] || die "VERSION offers the k3s $m agent but $a is missing -- rebuild with release/build.sh"
+  assets+=("$a" "$a.sha256"); agent_count=$((agent_count + 1))
+done
+ok "${#assets[@]} assets: Kubernetes $k8s_count version(s), $agent_count k3s agent(s)"
 
 if gh release view "$version" --repo "$repo" >/dev/null 2>&1; then
   ok "release exists; replacing its assets"

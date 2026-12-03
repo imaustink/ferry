@@ -809,10 +809,11 @@ succeeds "  overridable from the environment" \
   grep -q 'FERRY_KUBE_API_QPS:-' "$repo/ferry"
 succeeds "  and reaching the guest over the kernel command line" \
   grep -q 'ferry.apiqps' "$repo/experiments/18-node-image/Sources/ferry-node/main.swift"
-# Both heredocs in ferry write a kubelet.yaml; one of them having it is a
+# Three heredocs in ferry write a kubelet config (the server's, a joined
+# worker's, and the drop-in for a Mac that joined k3s); one lacking it is a
 # cluster where the first node is fast and a node added later is not.
-succeeds "  in both of ferry's kubelet configs" \
-  test "$(grep -c 'kubeAPIQPS:' "$repo/ferry")" = 2
+succeeds "  in all three of ferry's kubelet configs" \
+  test "$(grep -c 'kubeAPIQPS:' "$repo/ferry")" = 3
 
 # Teardown. Measured: a mode 1 purge was 3.9s and a mode 2 one 8.1s, almost
 # all of it waiting -- 0.5s poll ticks, a fixed `sleep 1`, and the API server

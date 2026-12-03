@@ -41,6 +41,7 @@ k8s=""
 out="$root/dist"
 node_image=1
 extra_k8s=1
+k3s_agents=1
 while [ $# -gt 0 ]; do
   case "$1" in
     --version) version="${2:-}"; shift 2 ;;
@@ -60,7 +61,10 @@ while [ $# -gt 0 ]; do
     # --kubernetes-version'. Off only on purpose, and VERSION then says so, so
     # a release cannot offer versions it did not publish.
     --without-extra-kubernetes) extra_k8s=""; shift ;;
-    *) die "usage: release/build.sh [--version vX.Y.Z] [--kubernetes-version vX.Y.Z] [--out <dir>] [--without-node-image] [--without-extra-kubernetes]" ;;
+    # The k3s agents 'ferry join --k3s' picks from by the server's minor, one
+    # download each. Off only on purpose, as above: VERSION then offers none.
+    --without-k3s-agents) k3s_agents=""; shift ;;
+    *) die "usage: release/build.sh [--version vX.Y.Z] [--kubernetes-version vX.Y.Z] [--out <dir>] [--without-node-image] [--without-extra-kubernetes] [--without-k3s-agents]" ;;
   esac
 done
 
@@ -108,6 +112,21 @@ if [ -n "$extra_k8s" ]; then
     [ -z "$inputs" ] || [ "$inputs" = "$(cat "$(ferry_version_dir "$v")/kubelet.inputs" 2>/dev/null)" ] \
       || die "kubelet $v was built from other patches -- run: ./ferry build --kubernetes-version $v --kubernetes-only"
     extras="$extras $v"
+  done
+fi
+
+# Each k3s agent the release offers, built from today's overlay for the tag
+# lib/versions.sh pins: the same check as the kubelets above.
+agents=""
+if [ -n "$k3s_agents" ]; then
+  for v in $FERRY_RELEASE_K3S_VERSIONS; do
+    m="${v%.*}"
+    adir="$(ferry_k3s_agent_dir "$m")"
+    [ -x "$adir/ferry-k3s-agent" ] && [ "$(cat "$adir/VERSION" 2>/dev/null)" = "$v" ] \
+      || die "no k3s agent built for $v -- run: ./build-k3s-agent.sh $m (or --without-k3s-agents)"
+    [ "$(ferry_k3s_agent_inputs "$v")" = "$(cat "$adir/agent.inputs" 2>/dev/null)" ] \
+      || die "the k3s $m agent was built from another overlay -- run: ./build-k3s-agent.sh $m"
+    agents="$agents $m"
   done
 fi
 
@@ -254,6 +273,7 @@ cat > "$dir/VERSION" <<META
 ferry=$version
 kubernetes=$k8s
 kubernetes-available=$available
+k3s-agents=${agents# }
 control-plane=$(ferry_manifest_field "$k8s" control-plane 2>/dev/null || echo unknown)
 etcd=$(ferry_manifest_field "$k8s" etcd 2>/dev/null || echo unknown)
 node-image=$([ -n "$node_image" ] && echo yes || echo no)
@@ -280,6 +300,13 @@ for v in $extras; do
   done
   rm -f "$out/ferry-$version-kubernetes-$v-darwin-arm64.tar.gz"
 done
+# And each k3s agent, as k3s-agent-<minor>/, which 'ferry join --k3s' unpacks
+# into bin/k3s-agents/<minor>/ when the server it joins asks for that minor.
+for m in $agents; do
+  mkdir -p "$stage/k3s-agent-$m"
+  cp "$(ferry_k3s_agent_dir "$m")"/{ferry-k3s-agent,VERSION,agent.inputs} "$stage/k3s-agent-$m/"
+  rm -f "$out/ferry-$version-k3s-agent-$m-darwin-arm64.tar.gz"
+done
 
 # Every tarball at once. gzip uses one core, so writing the four one after
 # another left the rest of the Mac idle for most of a minute. The main tarball
@@ -300,12 +327,19 @@ pack "$tarball" "ferry-$version" & pids="$pids $!"
 for v in $extras; do
   pack "$out/ferry-$version-kubernetes-$v-darwin-arm64.tar.gz" "kubernetes-$v" & pids="$pids $!"
 done
+for m in $agents; do
+  pack "$out/ferry-$version-k3s-agent-$m-darwin-arm64.tar.gz" "k3s-agent-$m" & pids="$pids $!"
+done
 failed=""
 for pid in $pids; do wait "$pid" || failed=1; done
 [ -z "$failed" ] || die "could not write every tarball into $out"
 for v in $extras; do
   ktar="$out/ferry-$version-kubernetes-$v-darwin-arm64.tar.gz"
   ok "kubernetes $v, a separate download ($(du -h "$ktar" | awk '{print $1}'))"
+done
+for m in $agents; do
+  atar="$out/ferry-$version-k3s-agent-$m-darwin-arm64.tar.gz"
+  ok "k3s agent $m, a separate download ($(du -h "$atar" | awk '{print $1}'))"
 done
 
 echo

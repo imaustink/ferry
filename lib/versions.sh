@@ -67,6 +67,39 @@ FERRY_DEFAULT_K8S_VERSION="v1.37.0"
 # shellcheck disable=SC2034 # read by ferry and release/build.sh
 FERRY_RELEASE_K8S_VERSIONS="v1.34.0 v1.35.8 v1.36.4 v1.37.0"
 
+# The k3s agents a release offers, one per minor, for 'ferry join --k3s'
+# (docs/K3S.md). Each is k3s's own agent built for darwin from that tag by
+# build-k3s-agent.sh, and published as a download of its own beside the
+# release (ferry-<release>-k3s-agent-<minor>-darwin-arm64.tar.gz); a Mac
+# fetches the one for its server's minor when it joins. The newest patch of
+# each minor that ferry has a kubelet for.
+# shellcheck disable=SC2034 # read by ferry, build-k3s-agent.sh and release/build.sh
+FERRY_RELEASE_K3S_VERSIONS="v1.34.13+k3s1 v1.35.11+k3s1 v1.36.7+k3s1 v1.37.3+k3s1"
+
+# Where the agent for a minor (v1.37) lives: beside the Kubernetes store, and
+# like it shared by every profile.
+ferry_k3s_agent_dir() { echo "$(ferry_root)/bin/k3s-agents/$1"; }
+# The k3s release a minor is built from, from the list above.
+ferry_k3s_release_for() { # minor
+  local v
+  for v in $FERRY_RELEASE_K3S_VERSIONS; do
+    case "$v" in "$1".*) echo "$v"; return 0 ;; esac
+  done
+  return 1
+}
+# One hash of what an agent is built from besides k3s's tree, as
+# ferry_kubelet_inputs is for the kubelet, so a changed overlay rebuilds it.
+ferry_k3s_agent_inputs() { # k3s-version
+  local root; root="$(ferry_root)"
+  [ -f "$root/build-k3s-agent.sh" ] && [ -d "$root/patches/k3s-agent" ] || return 0
+  (
+    cd "$root" || exit 1
+    echo "$1"
+    find patches/k3s-agent -type f ! -name '*_test.go' -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256
+    shasum -a 256 build-k3s-agent.sh
+  ) | shasum -a 256 | cut -d' ' -f1
+}
+
 # --- version arithmetic ---------------------------------------------------
 
 ferry_version_valid() { # vX.Y.Z
