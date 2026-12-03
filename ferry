@@ -3755,8 +3755,8 @@ EOF
     --exec-socket "$FERRY_EXEC_SOCK" --streamer-control "$FERRY_STREAMER_SOCK" \
     --nft-bundle "$here/guest/nft" --proxyd-socket "$FERRY_PROXYD_SOCK" \
     --service-cidr "$SERVICE_CIDR" \
-    --kubelet-root "$FERRY_RUN/kubelet" --storage-root "$FERRY_HOME/volumes" \
-    ${FERRY_HOST_PATH_ROOTS:+--host-path-roots "$FERRY_HOST_PATH_ROOTS"} \
+    --kubelet-root "$FERRY_RUN/kubelet" --storage-root "$FERRY_HOME/volumes" --claims-root "$FERRY_HOME/volume-claims" \
+    --host-path-roots "$(ferry_host_path_roots)" \
     --netpol-socket "$FERRY_NETPOL_SOCK" --gpud-socket "$FERRY_GPUD_SOCK" \
     --cni "$here/bin/ferry-cni" \
     --cni-host-plugins "$here/ferry-cni/plugins/host" \
@@ -3843,7 +3843,7 @@ EOF
     fi
     if [ -x "$here/bin/ferry-storage" ]; then
       "$here/bin/ferry-storage" --kubeconfig "$FERRY_RUN/kubelet.conf" \
-        --node-name "$name" --root "$FERRY_HOME/volumes" --default=false \
+        --node-name "$name" --root "$FERRY_HOME/volumes" --claims-dir "$FERRY_HOME/volume-claims" --default=false \
         >"$FERRY_RUN/logs/ferry-storage.log" 2>&1 &
       echo $! > "$FERRY_RUN/ferry-storage.pid"
       ok "PersistentVolumeClaims of class ferry-local bind to $FERRY_HOME/volumes"
