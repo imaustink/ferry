@@ -458,6 +458,12 @@ own.
 | `FERRY_VOLUME_RECONCILE_MS` | `10` | the volume manager's reconciler period, patched into the kubelet at build time. Upstream is 100 |
 | `FERRY_VOLUME_POPULATE_MS` | `10` | its desired-state populator period. Upstream is 100 |
 | `FERRY_VOLUME_RETRY_MS` | `20` | how often `WaitForAttachAndMount` re-checks. Upstream is 300. Together these three were ~290ms of sleeping on the critical path of every pod start |
+| `FERRY_NODE_TAINT` | `ferry.dev/mac=true:NoSchedule` | the taint a Mac that joined k3s registers with ([K3S.md](K3S.md)) |
+| `FERRY_K3S_KUBECONFIG` | kubectl's | on a Mac that joined k3s, the kubeconfig `ferry image build` makes its builder pod with; the node's own credential may not |
+| `FERRY_FLANNEL_PORT` | `8472` | on a Mac that joined k3s, the UDP port its VXLAN endpoint listens on: flannel's |
+| `FERRY_FLANNEL_BIND` | the Mac's address | the address it listens on. A specific address, so another ferry cluster on the Mac can hold the wildcard |
+| `FERRY_FLANNEL_VTEP_MAC` | from the node name | the MAC address it advertises to flannel |
+| `FERRY_FLANNEL_VNI` | `1` | the VXLAN network flannel uses; k3s's is 1 |
 | `FERRY_CRI_TRACE` | unset | `1` makes `ferry-cri` log how long each CreateContainer and StartContainer took, and each pod VM boot by phase, to the ferry-cri log. What `experiments/31-restart-in-place` measures with |
 
 ### Networking

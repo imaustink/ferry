@@ -7,6 +7,18 @@ From v1.0.0, what may and may not change between releases is in
 
 ## Unreleased
 
+### Added
+
+- **Experimental: join a k3s cluster.** `ferry join --k3s --server <host>:6443
+  --token <node-token>` runs k3s's own agent, built for macOS, with ferry's
+  kubelet and one VM per pod. Pod networking on k3s's flannel, Services,
+  NodePort, `logs`/`exec`/`port-forward`, the GPU and `ferry image build`
+  work as they do on a ferry cluster. Claims and NetworkPolicy need a grant
+  from the cluster's admin, which `ferry k3s grant` prints. A release
+  carries an agent per k3s minor (v1.34 to v1.37), each a separate download,
+  and `join` switches to the server's minor before the node registers. See
+  [docs/K3S.md](docs/K3S.md).
+
 ### Security
 
 - **A pod can no longer mount any directory on the Mac.** Every mount reaches

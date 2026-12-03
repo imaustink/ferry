@@ -65,8 +65,11 @@ printf '\033[1m%s\033[0m\n' "the list of what ferry binds"
 # back to hand-declared machines; shifting it put it in this list's scope.
 # 5050 is ferry-registry and 5051 its port for the other Macs. Not 5000, which
 # macOS's AirPlay receiver holds. 6444 is ferry-netpol's port for the other
-# Macs' nodes; a joining Mac finds it one above the API server's.
-FERRY_UP_PORTS="6443 6444 2379 2380 8081 10257 10259 10248 10250 10350 8472 8700 5050 5051"
+# Macs' nodes; a joining Mac finds it one above the API server's. 6446 is
+# the load balancer a Mac that joined k3s runs for its agent, and 6445 the
+# second one k3s's agent opens one below it when the server's API port is not
+# its supervisor's (k3s's own default is 6444, which is ferry-netpol's here).
+FERRY_UP_PORTS="6443 6444 6445 6446 2379 2380 8081 10257 10259 10248 10250 10350 8472 8700 5050 5051"
 
 # Anything ferry adds PORT_SHIFT to is a port it binds once per profile, which
 # is exactly what belongs in the list. The node block is not here and should

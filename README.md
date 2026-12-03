@@ -543,7 +543,8 @@ keeps running keeps the pages it has touched. Machines are off until
 ## Status
 
 What has been proven, and where it was measured.
-[docs/GAPS.md](docs/GAPS.md) is what ferry does not do yet, measured against
+[docs/K3S.md](docs/K3S.md) is joining a Mac to a k3s cluster, which is
+experimental. [docs/GAPS.md](docs/GAPS.md) is what ferry does not do yet, measured against
 kind and minikube. [docs/HANDOFF.md](docs/HANDOFF.md) is the architecture and
 the gotchas that cost time, as they stood when `ferry-cri` first ran pods.
 [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) is what stays stable across 1.x
