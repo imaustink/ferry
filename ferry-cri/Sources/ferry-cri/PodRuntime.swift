@@ -87,6 +87,9 @@ struct RuntimeConfig: Sendable {
     /// Read-ahead of a pod's image, scratch and volume disks, in KiB. The init
     /// disk stays at the kernel's 128. See ReadAhead.swift.
     var podReadAheadKB: Int = ReadAhead.defaultKB
+    /// Which Mac directories a pod's mounts may come from. The default allows
+    /// none. See HostPathPolicy.swift.
+    var hostPaths = HostPathPolicy(kubeletRoot: nil, storageRoot: nil, claimsRoot: nil, ownerRoots: [])
 }
 
 enum RuntimeFailure: Error, CustomStringConvertible {
@@ -1562,6 +1565,23 @@ actor PodRuntime {
             throw RuntimeFailure.notFound("image \(imageRef) has not been pulled")
         }
 
+        // Every mount source is a directory on the Mac, shared as the Mac's
+        // user, so each must be one this pod may have -- checked before a
+        // block volume is claimed or anything else is made. See
+        // HostPathPolicy.swift.
+        var resolvedSources: [String: String] = [:]
+        if let record = sandboxes[sandboxID] {
+            for mount in cfg.mounts where !mount.hostPath.isEmpty && !mount.containerPath.isEmpty {
+                switch config.hostPaths.check(mount.hostPath, podUID: record.uid, namespace: record.namespace) {
+                case .allowed(let resolved):
+                    resolvedSources[mount.hostPath] = resolved
+                case .refused(let reason):
+                    print("    refused a mount for \(record.namespace)/\(record.name): \(reason)")
+                    throw RuntimeFailure.invalid(reason)
+                }
+            }
+        }
+
         // Block-backed PersistentVolumes first, before anything is made for
         // this container: a volume another pod holds fails the call, and it
         // should fail before anything else is made for the container.
@@ -1757,8 +1777,10 @@ actor PodRuntime {
                     subpath: block.subPath.isEmpty ? nil : block.subPath))
                 continue
             }
+            // The source as it was checked, with its symlinks resolved, so a
+            // link planted in a volume cannot point the share elsewhere.
             collected.append(.share(
-                source: mount.hostPath,
+                source: resolvedSources[mount.hostPath] ?? mount.hostPath,
                 destination: mount.containerPath,
                 options: mount.readonly ? ["ro"] : []
             ))

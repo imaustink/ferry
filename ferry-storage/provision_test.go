@@ -33,7 +33,7 @@ func provision(t *testing.T, claim *corev1.PersistentVolumeClaim) (*corev1.Persi
 		Labels: map[string]string{hostLabel: "mac", "ferry.dev/mode": "shared"}}}
 	root := t.TempDir()
 	client := fake.NewSimpleClientset(machine)
-	p := &provisioner{client: client, node: "mac", root: root, class: "ferry-local", blockClass: "ferry-local-block"}
+	p := &provisioner{client: client, node: "mac", root: root, claimsDir: t.TempDir(), class: "ferry-local", blockClass: "ferry-local-block"}
 	p.consider(context.Background(), claim)
 	pv, err := client.CoreV1().PersistentVolumes().Get(context.Background(), "pvc-"+string(claim.UID), metav1.GetOptions{})
 	if err != nil {
@@ -89,5 +89,34 @@ func TestBlockClassOnTheMacIsTheMacsDisk(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(root, "pvc-1b4e28ba-2fa1-11d2-883f-0016d3cca427", imageName)); err != nil {
 		t.Errorf("no image for ferry-cri to attach: %v", err)
+	}
+}
+
+// A volume made before volumes recorded their namespace gets one when the
+// informer lists it, and only a volume of this provisioner's, under its root.
+func TestRememberRecordsTheClaimsNamespace(t *testing.T) {
+	root := t.TempDir()
+	claims := t.TempDir()
+	p := &provisioner{root: root, claimsDir: claims}
+	pv := func(name, path, ns, by string) *corev1.PersistentVolume {
+		return &corev1.PersistentVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Annotations: map[string]string{"pv.kubernetes.io/provisioned-by": by}},
+			Spec: corev1.PersistentVolumeSpec{
+				PersistentVolumeSource: corev1.PersistentVolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: path}},
+				ClaimRef:               &corev1.ObjectReference{Namespace: ns},
+			},
+		}
+	}
+	p.remember(pv("pvc-a", filepath.Join(root, "pvc-a"), "app", provisionerName))
+	p.remember(pv("pvc-b", filepath.Join(root, "pvc-b"), "app", "someone-else"))
+	p.remember(pv("pvc-c", "/elsewhere/pvc-c", "app", provisionerName))
+
+	if b, err := os.ReadFile(filepath.Join(claims, "pvc-a")); err != nil || string(b) != "app\n" {
+		t.Fatalf("pvc-a recorded as %q, %v; want app", b, err)
+	}
+	for _, name := range []string{"pvc-b", "pvc-c"} {
+		if _, err := os.Stat(filepath.Join(claims, name)); err == nil {
+			t.Errorf("%s was recorded, but is not this provisioner's volume under its root", name)
+		}
 	}
 }

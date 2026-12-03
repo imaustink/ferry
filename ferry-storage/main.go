@@ -21,6 +21,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"os/signal"
 	"syscall"
 	"time"
@@ -43,6 +44,7 @@ func main() {
 	kubeconfig := flag.String("kubeconfig", "", "kubeconfig with access to claims and volumes")
 	nodeName := flag.String("node-name", "", "this node; only claims assigned here are served")
 	root := flag.String("root", "", "directory on this Mac to keep volumes in")
+	claimsDir := flag.String("claims-dir", "", "directory to record each volume's namespace in, outside --root (default: <root>-claims)")
 	className := flag.String("class", "ferry-local", "name of the StorageClass to offer")
 	makeDefault := flag.Bool("default", true, "mark that class default, so a claim without one still binds")
 	blockClass := flag.String("block-class", "", "also offer this class, whose single-writer claims are disks on machines too")
@@ -57,6 +59,13 @@ func main() {
 		fmt.Fprintf(os.Stderr, "cannot use %s: %v\n", *root, err)
 		os.Exit(1)
 	}
+	if *claimsDir == "" {
+		*claimsDir = filepath.Clean(*root) + "-claims"
+	}
+	// Where the records were kept before they moved out of the volumes
+	// directory, which machines can write. Nothing reads them now; they are
+	// rewritten in the new place as the informer lists each volume.
+	_ = os.RemoveAll(filepath.Join(*root, ".claims"))
 
 	config, err := clientcmd.BuildConfigFromFlags("", *kubeconfig)
 	if err != nil {
@@ -72,21 +81,21 @@ func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	p := &provisioner{client: client, node: *nodeName, root: *root, class: *className, blockClass: *blockClass}
+	p := &provisioner{client: client, node: *nodeName, root: *root, claimsDir: *claimsDir, class: *className, blockClass: *blockClass}
 	p.ensureClass(ctx, *makeDefault)
 
 	factory := informers.NewSharedInformerFactory(client, 5*time.Minute)
 	claims := factory.Core().V1().PersistentVolumeClaims()
 	claims.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc: func(obj any) { p.consider(ctx, obj) },
+		AddFunc:    func(obj any) { p.consider(ctx, obj) },
 		UpdateFunc: func(_, obj any) { p.consider(ctx, obj) },
 	})
 	p.claims = claims.Lister()
 
 	volumes := factory.Core().V1().PersistentVolumes()
 	volumes.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-		UpdateFunc: func(_, obj any) { p.reclaim(ctx, obj) },
-		AddFunc:    func(obj any) { p.reclaim(ctx, obj) },
+		UpdateFunc: func(_, obj any) { p.remember(obj); p.reclaim(ctx, obj) },
+		AddFunc:    func(obj any) { p.remember(obj); p.reclaim(ctx, obj) },
 	})
 
 	factory.Start(ctx.Done())

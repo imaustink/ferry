@@ -351,8 +351,24 @@ spec: {cpus: 2, memory: 4Gi, durability: power-loss}
 Besides the settings above, the file takes a few that are one
 environment variable each: `podMemoryMiB` (`FERRY_POD_MEMORY_MIB`), `podCPUs`
 (`FERRY_POD_CPUS`), `maxPods` (`FERRY_MAX_PODS`), `machineLimitCPUs`
-(`FERRY_MACHINE_LIMIT_CPUS`) and `machineLimitMemoryGi`
-(`FERRY_MACHINE_LIMIT_MEMORY_GI`).
+(`FERRY_MACHINE_LIMIT_CPUS`), `machineLimitMemoryGi`
+(`FERRY_MACHINE_LIMIT_MEMORY_GI`) and `hostPathRoots` (`FERRY_HOST_PATH_ROOTS`).
+
+**`hostPathRoots`** is the Mac directories a pod may mount with `hostPath`,
+separated by `:`, and by default there are none. A pod's mounts are virtiofs
+shares served as your user, so a directory offered here can be read and
+written by any pod that names it, in any namespace. Offer the directories a
+workload needs. A directory that holds ferry's own state, or is inside it,
+is refused, since it holds the cluster's keys and the kubelet's credentials:
+not your home directory, `/tmp` or `/`. A pod's own volumes (ServiceAccount
+tokens, ConfigMaps, Secrets, emptyDir) and its namespace's
+PersistentVolumeClaims need nothing here. A hostPath that is not offered fails
+the container with `hostPath … is not offered by this Mac`. It takes effect at
+the next `ferry restart`.
+
+```sh
+ferry config set hostPathRoots ~/src/myapp/fixtures:/Volumes/datasets
+```
 
 **Before this file** the same choices were two marker files in `~/.ferry`,
 `durability` and `machines-enabled`, written by flags and read back without a
