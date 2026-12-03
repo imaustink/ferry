@@ -135,6 +135,10 @@ func (p *provisioner) consider(ctx context.Context, obj any) {
 		klog.ErrorS(err, "Could not create the volume directory", "path", path)
 		return
 	}
+	if err := p.recordClaim(name, claim.Namespace); err != nil {
+		klog.ErrorS(err, "Could not record the volume's namespace", "path", path)
+		return
+	}
 	// A disk image only for a pod on the Mac's own node, where ferry-cri
 	// attaches it to the pod's VM and the volume is pinned to that node. A
 	// machine cannot attach one after it has booted, so a volume anywhere else
@@ -332,9 +336,53 @@ func (p *provisioner) reclaim(ctx context.Context, obj any) {
 		klog.ErrorS(err, "Could not remove the volume directory", "path", dir)
 		return
 	}
+	_ = os.Remove(filepath.Join(p.root, claimsDir, filepath.Base(dir)))
 	if err := p.client.CoreV1().PersistentVolumes().Delete(ctx, volume.Name, metav1.DeleteOptions{}); err != nil {
 		klog.ErrorS(err, "Could not delete the volume", "volume", volume.Name)
 		return
 	}
 	klog.InfoS("Reclaimed", "volume", volume.Name, "path", dir)
+}
+
+// claimsDir is where each volume's namespace is recorded, one file per volume
+// named after it. ferry-cri shares a volume's directory into a pod only if the
+// pod's namespace is the one recorded here (ferry-cri's HostPathPolicy.swift),
+// so a pod cannot name another namespace's volume as a hostPath. It sits beside
+// the volumes rather than in them, where a pod with the volume could rewrite
+// it; a PersistentVolume's name cannot begin with a dot, so it is never a
+// volume.
+const claimsDir = ".claims"
+
+func (p *provisioner) recordClaim(name, namespace string) error {
+	dir := filepath.Join(p.root, claimsDir)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	path := filepath.Join(dir, name)
+	if b, err := os.ReadFile(path); err == nil && strings.TrimSpace(string(b)) == namespace {
+		return nil
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(namespace+"\n"), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+// remember records the namespace of a volume this provisioner made before
+// volumes carried one, so a pod already using it keeps it after an upgrade.
+// Every volume passes through here when the informer first lists it.
+func (p *provisioner) remember(obj any) {
+	volume, ok := obj.(*corev1.PersistentVolume)
+	if !ok || volume.Annotations["pv.kubernetes.io/provisioned-by"] != provisionerName ||
+		volume.Spec.ClaimRef == nil || volume.Spec.HostPath == nil {
+		return
+	}
+	dir := volume.Spec.HostPath.Path
+	if filepath.Dir(dir) != p.root {
+		return
+	}
+	if err := p.recordClaim(filepath.Base(dir), volume.Spec.ClaimRef.Namespace); err != nil {
+		klog.ErrorS(err, "Could not record the volume's namespace", "volume", volume.Name)
+	}
 }

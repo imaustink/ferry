@@ -91,3 +91,31 @@ func TestBlockClassOnTheMacIsTheMacsDisk(t *testing.T) {
 		t.Errorf("no image for ferry-cri to attach: %v", err)
 	}
 }
+
+// A volume made before volumes recorded their namespace gets one when the
+// informer lists it, and only a volume of this provisioner's, under its root.
+func TestRememberRecordsTheClaimsNamespace(t *testing.T) {
+	root := t.TempDir()
+	p := &provisioner{root: root}
+	pv := func(name, path, ns, by string) *corev1.PersistentVolume {
+		return &corev1.PersistentVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Annotations: map[string]string{"pv.kubernetes.io/provisioned-by": by}},
+			Spec: corev1.PersistentVolumeSpec{
+				PersistentVolumeSource: corev1.PersistentVolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: path}},
+				ClaimRef:               &corev1.ObjectReference{Namespace: ns},
+			},
+		}
+	}
+	p.remember(pv("pvc-a", filepath.Join(root, "pvc-a"), "app", provisionerName))
+	p.remember(pv("pvc-b", filepath.Join(root, "pvc-b"), "app", "someone-else"))
+	p.remember(pv("pvc-c", "/elsewhere/pvc-c", "app", provisionerName))
+
+	if b, err := os.ReadFile(filepath.Join(root, claimsDir, "pvc-a")); err != nil || string(b) != "app\n" {
+		t.Fatalf("pvc-a recorded as %q, %v; want app", b, err)
+	}
+	for _, name := range []string{"pvc-b", "pvc-c"} {
+		if _, err := os.Stat(filepath.Join(root, claimsDir, name)); err == nil {
+			t.Errorf("%s was recorded, but is not this provisioner's volume under its root", name)
+		}
+	}
+}

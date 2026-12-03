@@ -78,15 +78,15 @@ func main() {
 	factory := informers.NewSharedInformerFactory(client, 5*time.Minute)
 	claims := factory.Core().V1().PersistentVolumeClaims()
 	claims.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc: func(obj any) { p.consider(ctx, obj) },
+		AddFunc:    func(obj any) { p.consider(ctx, obj) },
 		UpdateFunc: func(_, obj any) { p.consider(ctx, obj) },
 	})
 	p.claims = claims.Lister()
 
 	volumes := factory.Core().V1().PersistentVolumes()
 	volumes.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-		UpdateFunc: func(_, obj any) { p.reclaim(ctx, obj) },
-		AddFunc:    func(obj any) { p.reclaim(ctx, obj) },
+		UpdateFunc: func(_, obj any) { p.remember(obj); p.reclaim(ctx, obj) },
+		AddFunc:    func(obj any) { p.remember(obj); p.reclaim(ctx, obj) },
 	})
 
 	factory.Start(ctx.Done())

@@ -258,7 +258,7 @@ ferry_config_unset() { # key
 # The settings that are one environment variable each. Read here, before
 # anything below consults the variable, and only where the environment has not
 # already said: `FERRY_POD_MEMORY_MIB=1024 ferry up` still means this run.
-FERRY_CONFIG_ENV="podMemoryMiB=FERRY_POD_MEMORY_MIB podCPUs=FERRY_POD_CPUS maxPods=FERRY_MAX_PODS machineLimitCPUs=FERRY_MACHINE_LIMIT_CPUS machineLimitMemoryGi=FERRY_MACHINE_LIMIT_MEMORY_GI"
+FERRY_CONFIG_ENV="podMemoryMiB=FERRY_POD_MEMORY_MIB podCPUs=FERRY_POD_CPUS maxPods=FERRY_MAX_PODS machineLimitCPUs=FERRY_MACHINE_LIMIT_CPUS machineLimitMemoryGi=FERRY_MACHINE_LIMIT_MEMORY_GI hostPathRoots=FERRY_HOST_PATH_ROOTS"
 # Which of them the environment set, so `ferry config` can say a value is this
 # run's rather than the file's.
 FERRY_CONFIG_FROM_ENV=""
@@ -1973,6 +1973,8 @@ cmd_up() {
 
   FERRY_VERSION="$(ferry_runtime_version)" "$here/bin/ferry-cri" \
     --endpoint "$FERRY_SOCK" --state "$FERRY_RUN/cri" --kernel "$KERNEL" \
+    --kubelet-root "$FERRY_RUN/kubelet" --storage-root "$FERRY_HOME/volumes" \
+    ${FERRY_HOST_PATH_ROOTS:+--host-path-roots "$FERRY_HOST_PATH_ROOTS"} \
     --pod-subnet "$POD_SUBNET" --pod-cpus "$POD_CPUS" --pod-memory-mib "$POD_MEMORY_MIB" \
     ${FERRY_POD_READAHEAD_KB:+--pod-read-ahead-kb "$FERRY_POD_READAHEAD_KB"} \
     --exec-socket "$FERRY_EXEC_SOCK" --streamer-control "$FERRY_STREAMER_SOCK" \
@@ -3178,6 +3180,8 @@ cmd_node_add() {
   # holding a peer per node on the Mac rather than one.
   FERRY_VERSION="$(ferry_runtime_version)" "$here/bin/ferry-cri" \
     --endpoint "$sock" --state "$run/cri" --kernel "$KERNEL" \
+    --kubelet-root "$run/kubelet" --storage-root "$FERRY_HOME/volumes" \
+    ${FERRY_HOST_PATH_ROOTS:+--host-path-roots "$FERRY_HOST_PATH_ROOTS"} \
     --pod-subnet auto --pod-cpus "$POD_CPUS" --pod-memory-mib "$POD_MEMORY_MIB" \
     ${FERRY_POD_READAHEAD_KB:+--pod-read-ahead-kb "$FERRY_POD_READAHEAD_KB"} \
     --exec-socket "$exec_sock" --streamer-control "$streamer_sock" \
@@ -3656,6 +3660,8 @@ start_worker() { # name index server(host:port)
 
   FERRY_VERSION="$(ferry_runtime_version)" "$here/bin/ferry-cri" \
     --endpoint "$FERRY_SOCK" --state "$FERRY_RUN/cri" --kernel "$KERNEL" \
+    --kubelet-root "$FERRY_RUN/kubelet" --storage-root "$FERRY_HOME/volumes" \
+    ${FERRY_HOST_PATH_ROOTS:+--host-path-roots "$FERRY_HOST_PATH_ROOTS"} \
     --pod-subnet auto --pod-cpus "$POD_CPUS" --pod-memory-mib "$POD_MEMORY_MIB" \
     ${FERRY_POD_READAHEAD_KB:+--pod-read-ahead-kb "$FERRY_POD_READAHEAD_KB"} \
     --exec-socket "$FERRY_EXEC_SOCK" --streamer-control "$FERRY_STREAMER_SOCK" \
@@ -6918,7 +6924,7 @@ cmd_status() {
 # The file itself, and why it exists, is described where FERRY_CONFIG is set.
 
 # Every key the file may carry, in the order `ferry config` shows them.
-FERRY_CONFIG_KEYS="purpose durability defaultRuntime mergeKubeconfig machines machineDurability podMemoryMiB podCPUs maxPods machineLimitCPUs machineLimitMemoryGi"
+FERRY_CONFIG_KEYS="purpose durability defaultRuntime mergeKubeconfig machines machineDurability podMemoryMiB podCPUs maxPods machineLimitCPUs machineLimitMemoryGi hostPathRoots"
 
 # A value as it should be written, or a failure: 1 for a value the key does
 # not take, 2 for a key there is no such thing as.
@@ -6931,6 +6937,18 @@ ferry_config_check() { # key value
     machineDurability) case "$2" in power-loss|os-crash|process-crash) echo "$2" ;; *) return 1 ;; esac ;;
     podMemoryMiB|podCPUs|maxPods|machineLimitCPUs|machineLimitMemoryGi)
                 case "$2" in ''|*[!0-9]*|0) return 1 ;; *) echo "$2" ;; esac ;;
+    # The Mac directories pods may mount with hostPath, and nothing else
+    # (ferry-cri's HostPathPolicy.swift). Absolute, existing, separated by :.
+    hostPathRoots)
+                local dir out=""
+                local IFS=:
+                for dir in $2; do
+                  case "$dir" in /*) : ;; *) return 1 ;; esac
+                  [ -d "$dir" ] || return 1
+                  out="${out:+$out:}$(cd "$dir" && pwd -P)"
+                done
+                [ -n "$out" ] || return 1
+                echo "$out" ;;
     *) return 2 ;;
   esac
 }
@@ -6941,6 +6959,7 @@ ferry_config_values() { # key
     machines|mergeKubeconfig) echo "true | false" ;;
     defaultRuntime) echo "ferry-vm | ferry-shared | none" ;;
     machineDurability) echo "power-loss | os-crash | process-crash" ;;
+    hostPathRoots) echo "existing absolute directories, separated by :" ;;
     *)          echo "a whole number" ;;
   esac
 }
@@ -6985,6 +7004,7 @@ ferry_config_effective() { # key -> "value<TAB>source"
         podMemoryMiB) value="$POD_MEMORY_MIB" ;; podCPUs) value="$POD_CPUS" ;;
         maxPods) value="$MAX_PODS" ;; machineLimitCPUs) value="$MACHINE_LIMIT_CPUS" ;;
         machineLimitMemoryGi) value="$MACHINE_LIMIT_MEMORY_GI" ;;
+        hostPathRoots) value="${FERRY_HOST_PATH_ROOTS:-none}" ;;
       esac
       case " $FERRY_CONFIG_FROM_ENV " in
         *" $key "*) printf '%s\t%s, this run only\n' "$value" "$var" ;;

@@ -7,6 +7,21 @@ From v1.0.0, what may and may not change between releases is in
 
 ## Unreleased
 
+### Security
+
+- **A pod can no longer mount any directory on the Mac.** Every mount reaches
+  the pod's VM as a virtiofs share served as the Mac's user, and nothing checked
+  where it came from, so `hostPath: {path: /Users/<you>}` in any namespace could
+  write `~/.zshrc` or a LaunchAgent: code as you at your next shell or login.
+  On a cluster other Macs have joined, that was anyone who may create a pod, on
+  every Mac. A mount is now allowed only from the pod's own volumes (tokens,
+  ConfigMaps, Secrets, emptyDir), a PersistentVolumeClaim of the pod's own
+  namespace, or a directory you offer:
+  `ferry config set hostPathRoots ~/src:/Volumes/data` (or
+  `FERRY_HOST_PATH_ROOTS`), then `ferry restart`. Anything else fails to start
+  with `hostPath … is not offered by this Mac`. A pod that used a hostPath on
+  purpose needs its directory offered.
+
 ### Fixed
 
 - **A Homebrew install is the default cluster.** Homebrew's prefix is itself a
