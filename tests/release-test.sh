@@ -37,7 +37,7 @@ tarball="${1:-}"
 if [ -z "$tarball" ]; then
   # Newest, so a checkout that has built several releases tests the one it just
   # made rather than whichever sorts first.
-  tarball="$(find "$repo/dist" -maxdepth 1 -name 'ferry-*-darwin-arm64.tar.gz' -print0 2>/dev/null \
+  tarball="$(find "$repo/dist" -maxdepth 1 -name 'ferry-*-darwin-arm64.tar.gz' ! -name '*-kubernetes-*' ! -name '*-k3s-agent-*' -print0 2>/dev/null \
     | xargs -0 ls -t 2>/dev/null | head -1)"
 fi
 if [ -z "$tarball" ] || [ ! -f "$tarball" ]; then

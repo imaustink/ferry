@@ -1,0 +1,44 @@
+# A throwaway single-node k3s for experiment 44. Not the Pi cluster: nothing
+# here should need to touch anything real.
+#
+#   limactl start --name ferry-k3s --tty=false experiments/44-k3s-join/k3s.yaml
+#   limactl delete -f ferry-k3s
+base: template:k3s
+cpus: 2
+memory: 3GiB
+disk: 12GiB
+# vzNAT puts the VM on a network the Mac itself is on, so the Mac can reach
+# the VM's flannel and API server directly, and the VM can reach the Mac's
+# kubelet and switch at the gateway address.
+networks:
+- vzNAT: true
+provision:
+- mode: system
+  script: |
+    #!/bin/sh
+    set -eu
+    # Pin flannel and the node's address to the vzNAT interface the Mac is
+    # on (192.168.64.0/24, the Mac at .1). The other interface is Lima's
+    # user-mode network, which the Mac cannot route to.
+    #
+    # egress-selector-mode: disabled is the one change a k3s cluster needs for
+    # a ferry node, and FINDINGS.md says why. Everything else is stock: flannel
+    # VXLAN on 8472, anonymous auth off, separate client and server CAs.
+    #
+    # Lima runs the base template's provisioning (which installs and starts
+    # k3s) before this script, so k3s is restarted to read the config.
+    mkdir -p /etc/rancher/k3s
+    ip="$(ip -4 -o addr show lima0 | awk '{print $4}' | cut -d/ -f1)"
+    cat > /etc/rancher/k3s/config.yaml <<Y
+    flannel-iface: lima0
+    node-ip: $ip
+    tls-san: [$ip]
+    egress-selector-mode: disabled
+    Y
+    # flannel keeps an existing VXLAN device as it is, so drop the one the
+    # first start made on the wrong interface.
+    if systemctl is-active -q k3s; then
+      systemctl stop k3s
+      ip link del flannel.1 2>/dev/null || true
+      systemctl start k3s
+    fi

@@ -35,13 +35,14 @@ trap 'rm -rf "$sandbox"' EXIT
 
 printf '\033[1m%s\033[0m\n' "the kubelet does not garbage-collect images off a full Mac"
 # imagefs is the Mac's data volume, so a percentage threshold measures the
-# user's photos. Both kubelet configs -- the server's and a joined worker's --
-# have to carry it; the report that found this had fixed only one heredoc and
-# would have kept losing images on every worker.
-is "both kubelet configs set the high threshold" \
-  "$(grep -c '^imageGCHighThresholdPercent: 100$' "$repo/ferry")" 2
+# user's photos. Every kubelet config -- the server's, a joined worker's, and
+# the drop-in a Mac that joined k3s gives k3s's agent -- has to carry it; the
+# report that found this had fixed only one heredoc and would have kept losing
+# images on every worker.
+is "all three kubelet configs set the high threshold" \
+  "$(grep -c '^imageGCHighThresholdPercent: 100$' "$repo/ferry")" 3
 is "and the low one" \
-  "$(grep -c '^imageGCLowThresholdPercent: 99$' "$repo/ferry")" 2
+  "$(grep -c '^imageGCLowThresholdPercent: 99$' "$repo/ferry")" 3
 echo
 
 # --- kubeconfig --merge ------------------------------------------------------

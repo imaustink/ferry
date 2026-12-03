@@ -810,6 +810,9 @@ ferry -- Kubernetes on a Mac, one virtual machine per pod
   ferry addons images <n> check an addon's images have linux/arm64 builds
   ferry token create      print a command another Mac can join with
   ferry join ...          join this Mac to a cluster on another
+  ferry join --k3s --server <host:6443> --token <node-token>
+                          join a k3s cluster, with k3s's own agent
+  ferry k3s grant [node]  what a k3s admin applies for claims and NetworkPolicy
 
 Machines -- mode 2, where the node is the VM and pods share its kernel:
   ferry machines status   whether mode 2 is on, and what it is running
@@ -1851,6 +1854,10 @@ start_control_plane() { # version
 }
 
 cmd_up() {
+  if is_k3s_worker; then
+    [ $# -eq 0 ] || { bad "this Mac joined k3s; 'ferry up' takes no options here"; return 2; }
+    k3s_rejoin; return
+  fi
   # --durability power-loss|process-crash, remembered for this cluster.
   # Parsed before anything starts, because it decides how etcd and the machine
   # disks are opened and those happen early.
@@ -3442,9 +3449,41 @@ EOF
   echo "  $CLUSTER_CIDR for its own pods when it joins."
 }
 
+# What a Mac needs before it joins anything, ferry's cluster or k3s.
+join_preflight() { # binary...
+  # An installed release carries these; a checkout has to have built them.
+  local binary
+  for binary in "$@"; do
+    [ -x "$here/bin/$binary" ] && continue
+    bad "bin/$binary is missing -- run 'ferry build', or install a release: curl -sfL $FERRY_INSTALL_URL | sh -"
+    return 1
+  done
+  [ -f "$KERNEL" ] || {
+    bad "no guest kernel at $KERNEL -- run 'ferry kernel', or install a release: curl -sfL $FERRY_INSTALL_URL | sh -"
+    return 1; }
+
+  # macOS grants access to the local network per launching session, and an SSH
+  # session ends when the command returns. A node started over SSH therefore runs
+  # perfectly until that moment and then cannot reach the cluster at all, with
+  # "no route to host" against an address that answers ping and answers curl.
+  # Measured: zero failures for three minutes with the session held open, and
+  # failures within twenty seconds of it closing.
+  if [ -n "${SSH_CONNECTION:-}" ] && [ -z "${FERRY_ALLOW_SSH_JOIN:-}" ]; then
+    bad "this looks like an SSH session, and a node started from one stops being"
+    echo "    able to reach the cluster as soon as the session ends."
+    echo
+    echo "    Run 'ferry join' from a Terminal window on this Mac instead. If the"
+    echo "    first pod cannot reach the network, approve the local network prompt"
+    echo "    macOS shows the first time."
+    echo
+    echo "    To override anyway: FERRY_ALLOW_SSH_JOIN=1 ferry join ..."
+    return 1
+  fi
+}
+
 # Join this Mac to a cluster running on another.
 cmd_join() {
-  local server= token= ca_hash= node_name= index=
+  local server= token= ca_hash= node_name= index= k3s=
   while [ $# -gt 0 ]; do
     case "$1" in
       --server) server="$2"; shift 2 ;;
@@ -3452,9 +3491,31 @@ cmd_join() {
       --ca-hash) ca_hash="$2"; shift 2 ;;
       --node-name) node_name="$2"; shift 2 ;;
       --node-index) index="$2"; shift 2 ;;
+      --k3s) k3s=1; shift ;;
       *) bad "unknown option $1"; return 2 ;;
     esac
   done
+  # Experiment 45: a k3s cluster, joined by k3s's own agent built for darwin.
+  # It does the join (the server's K10 node token), the certificates and the
+  # API server's tunnel to the kubelet, so none of what follows applies.
+  if [ -n "$k3s" ]; then
+    [ -n "$server" ] && [ -n "$token" ] || {
+      bad "usage: ferry join --k3s --server <host:6443> --token <the server's node-token>"
+      return 2; }
+    # k3s assigns the pod CIDR; the agent finds out which before ferry-cri starts.
+    [ -n "$index" ] && warn "--node-index is ignored with --k3s: k3s assigns this node's pod CIDR"
+    case "$server" in https://*) server="${server#https://}" ;; esac
+    join_preflight ferry-cri ferry-streamer || return 1
+    if running k3s-agent || running ferry-cri; then
+      bad "this Mac is already running a node -- 'ferry down' first"; return 1
+    fi
+    NODE_NAME="${node_name:-$(hostname -s | tr '[:upper:]' '[:lower:]')}"
+    k3s_join_save "$server" "$NODE_NAME" "$token" || return 1
+    clear_stopped
+    echo worker > "$FERRY_HOME/role"
+    start_worker_k3s "$NODE_NAME" "$server"
+    return
+  fi
   [ -n "$server" ] && [ -n "$token" ] || {
     bad "usage: ferry join --server <host:6443> --token <token from 'ferry token create'>"
     return 2; }
@@ -3485,33 +3546,7 @@ cmd_join() {
   fi
   node_name="${node_name:-$(hostname -s | tr '[:upper:]' '[:lower:]')}"
 
-  # An installed release carries these; a checkout has to have built them.
-  for binary in ferry-cri kubelet ferry-streamer; do
-    [ -x "$here/bin/$binary" ] || {
-      bad "bin/$binary is missing -- run 'ferry build', or install a release: curl -sfL $FERRY_INSTALL_URL | sh -"
-      return 1; }
-  done
-  [ -f "$KERNEL" ] || {
-    bad "no guest kernel at $KERNEL -- run 'ferry kernel', or install a release: curl -sfL $FERRY_INSTALL_URL | sh -"
-    return 1; }
-
-  # macOS grants access to the local network per launching session, and an SSH
-  # session ends when the command returns. A node started over SSH therefore runs
-  # perfectly until that moment and then cannot reach the cluster at all, with
-  # "no route to host" against an address that answers ping and answers curl.
-  # Measured: zero failures for three minutes with the session held open, and
-  # failures within twenty seconds of it closing.
-  if [ -n "${SSH_CONNECTION:-}" ] && [ -z "${FERRY_ALLOW_SSH_JOIN:-}" ]; then
-    bad "this looks like an SSH session, and a node started from one stops being"
-    echo "    able to reach the cluster as soon as the session ends."
-    echo
-    echo "    Run 'ferry join' from a Terminal window on this Mac instead. If the"
-    echo "    first pod cannot reach the network, approve the local network prompt"
-    echo "    macOS shows the first time."
-    echo
-    echo "    To override anyway: FERRY_ALLOW_SSH_JOIN=1 ferry join ..."
-    return 1
-  fi
+  join_preflight ferry-cri kubelet ferry-streamer || return 1
 
   bold "joining $server as $node_name"
   mkdir -p "$FERRY_HOME/pki" "$FERRY_RUN"/{kubelet,pki,podlogs,containerlogs,volume-plugins,logs,cri}
@@ -3587,6 +3622,554 @@ EOF
   clear_stopped
   echo worker > "$FERRY_HOME/role"
   start_worker "$node_name" "$index" "$server" || return 1
+}
+
+# A node in a k3s cluster (experiment 45).
+#
+# ferry's runtime and switch, as start_worker has them, and then k3s's agent
+# -- built for darwin with ferry's executor (build-k3s-agent.sh) -- instead of
+# ferry's own kubelet launch. The agent runs ferry's kubelet with arguments it
+# builds itself, and ferry's settings go in beside k3s's as a drop-in.
+start_worker_k3s() { # name server(host:port) [attempt]
+  local name="$1" server="$2" attempt="${3:-1}"
+  local data="$FERRY_HOME/k3s"
+  local joined_at; joined_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  # The agent and kubelet for the server's minor, as last seen; the first
+  # join, which has not seen it, starts on the newest and corrects below.
+  local minor agent kubelet
+  minor="$(k3s_join_field server-minor)"
+  [ -n "$minor" ] || minor="$(k3s_agents_offered | tail -1)"
+  [ -n "$minor" ] || { bad "no k3s agent here -- run ./build-k3s-agent.sh"; return 1; }
+  agent="$(k3s_agent_for "$minor")" || return 1
+  kubelet="$(k3s_kubelet_for "$minor")" || return 1
+  echo "$agent" > "$FERRY_RUN/k3s-agent.path" 2>/dev/null || { mkdir -p "$FERRY_RUN" && echo "$agent" > "$FERRY_RUN/k3s-agent.path"; }
+  rm -f "$FERRY_SOCK" "$FERRY_EXEC_SOCK" "$FERRY_STREAMER_SOCK"
+  mkdir -p "$FERRY_RUN"/{kubelet,podlogs,containerlogs,volume-plugins,logs,cri} "$data/agent/etc/kubelet.conf.d"
+
+  # Flannel's VXLAN, carried by ferry-cri's switch. The VTEP's MAC is the
+  # node name's, so it is the same at every join and differs between Macs.
+  export FERRY_FLANNEL_PORT="${FERRY_FLANNEL_PORT:-8472}"
+  export FERRY_FLANNEL_BIND="${FERRY_FLANNEL_BIND:-$LAN_IP}"
+  export FERRY_FLANNEL_ROUTES="$FERRY_RUN/flannel-routes"
+  export FERRY_FLANNEL_VTEP_MAC="${FERRY_FLANNEL_VTEP_MAC:-$(printf %s "$name" | md5 | sed 's/^\(..\)\(..\)\(..\)\(..\).*/0e:fe:\1:\2:\3:\4/')}"
+  export FERRY_POD_CIDR_FILE="$FERRY_RUN/pod-cidr"
+  export FERRY_K3S_NETWORK_FILE="$FERRY_RUN/k3s-network"
+  : > "$FERRY_FLANNEL_ROUTES"; rm -f "$FERRY_POD_CIDR_FILE" "$FERRY_K3S_NETWORK_FILE"
+
+  # What ferry's kubelet needs that k3s's defaults do not say: ports clear of
+  # other clusters on this Mac, no cgroups, ferry's log and plugin paths.
+  # k3s's own file is 00-k3s-defaults.conf; later files win.
+  cat > "$data/agent/etc/kubelet.conf.d/50-ferry.conf" <<EOF
+apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+port: $(( 10250 + PORT_SHIFT ))
+healthzPort: $(( 10248 + PORT_SHIFT ))
+podLogsDir: $FERRY_RUN/podlogs
+volumePluginDir: $FERRY_RUN/volume-plugins
+kubeAPIQPS: $FERRY_KUBE_API_QPS
+kubeAPIBurst: $FERRY_KUBE_API_BURST
+evictionHard:
+  memory.available: "$EVICT_MEMORY"
+  nodefs.available: "$EVICT_DISK"
+  imagefs.available: "$EVICT_DISK"
+  nodefs.inodesFree: "5%"
+imageGCHighThresholdPercent: 100
+imageGCLowThresholdPercent: 99
+maxPods: $MAX_PODS
+cgroupsPerQOS: false
+enforceNodeAllocatable: []
+runtimeRequestTimeout: 10m
+EOF
+
+  # A log per start, the last one kept: what is read from it below has to
+  # be this start's, not an earlier refusal.
+  [ -f "$FERRY_RUN/logs/k3s-agent.log" ] && mv -f "$FERRY_RUN/logs/k3s-agent.log" "$FERRY_RUN/logs/k3s-agent.log.1"
+
+  # Its load balancer is on 6446 + PORT_SHIFT; k3s opens a second one below it,
+  # on 6445 + PORT_SHIFT, when the server's API port is not its supervisor's.
+  # Both are clear of ferry's other ports (tests/ports-test.sh).
+
+  # The agent starts first. ferry-cri's network is the cluster's, which only
+  # the agent can learn: its CRI step writes it (FERRY_K3S_NETWORK_FILE) and
+  # then waits for ferry-cri's socket, and the kubelet waits for that.
+  FERRY_KUBELET="$kubelet" FERRY_KUBELET_PIDFILE="$FERRY_RUN/kubelet.pid" \
+  FERRY_CONTAINER_LOGS_DIR="$FERRY_RUN/containerlogs" \
+  FERRY_MACHINE_MEMORY_FILE="$MACHINE_MEMORY_LEDGER" \
+  "$agent" agent --server "https://$server" --token-file "$K3S_TOKEN_FILE" \
+    --data-dir "$data" --node-name "$name" --node-ip "$LAN_IP" \
+    --container-runtime-endpoint "unix://$FERRY_SOCK" \
+    --lb-server-port "$(( 6446 + PORT_SHIFT ))" \
+    --node-label ferry.dev/mode=vm-per-pod --node-label "ferry.dev/host=$name" \
+    --node-taint "${FERRY_NODE_TAINT:-ferry.dev/mac=true:NoSchedule}" \
+    --kubelet-arg "root-dir=$FERRY_RUN/kubelet" \
+    >"$FERRY_RUN/logs/k3s-agent.log" 2>&1 &
+  echo $! > "$FERRY_RUN/k3s-agent.pid"
+  # Not this shell's job any more: stopping it for a second start would
+  # otherwise print bash's "Terminated" with the whole command line.
+  disown $!
+  echo "$name" > "$FERRY_RUN/node-name"
+
+  # Waited for, unless the agent has been told something waiting will not fix.
+  k3s_network_or_refusal() {
+    test -s "$FERRY_K3S_NETWORK_FILE" || k3s_agent_refused
+  }
+  ferry_await 120 k3s_network_or_refusal
+  if ! test -s "$FERRY_K3S_NETWORK_FILE"; then
+    if k3s_agent_refused; then
+      bad "k3s refused this Mac as $name: $(k3s_agent_refused)"
+      k3s_refusal_advice "$name"
+    else
+      bad "the k3s agent did not learn the cluster's network"; tail -8 "$FERRY_RUN/logs/k3s-agent.log"
+    fi
+    stop_k3s_node
+    return 1
+  fi
+  local expected index
+  CLUSTER_CIDR="$(awk '$1 == "cluster-cidr" {print $2}' "$FERRY_K3S_NETWORK_FILE")"
+  SERVICE_CIDR="$(awk '$1 == "service-cidr" {print $2}' "$FERRY_K3S_NETWORK_FILE")"
+  expected="$(awk '$1 == "pod-cidr" {print $2}' "$FERRY_K3S_NETWORK_FILE")"
+  local server_version server_minor
+  server_version="$(awk '$1 == "server-version" {print $2}' "$FERRY_K3S_NETWORK_FILE")"
+  server_minor="$(echo "$server_version" | sed -n 's/^\(v[0-9]*\.[0-9]*\)\..*/\1/p')"
+  # Nothing has registered yet: the kubelet waits for the runtime, which has
+  # not started. So an agent or kubelet that does not suit this server is
+  # swapped now, once, and leaves nothing behind in the cluster.
+  if [ -n "$server_minor" ] && [ "$server_minor" != "$minor" ]; then
+    k3s_join_set server-minor "$server_minor"
+    if [ -z "${K3S_SWITCHED:-}" ]; then
+      ok "the server is $server_version; starting again on its minor"
+      stop_k3s_node
+      K3S_SWITCHED=1 start_worker_k3s "$name" "$server" "$attempt"
+      return
+    fi
+  fi
+  index="$(echo "$expected" | cut -d. -f3)"
+  NODE_INDEX="$index"
+  ok "k3s's network: pods $CLUSTER_CIDR, Services $SERVICE_CIDR; this node expects $expected"
+
+  start_gpud
+  start_netd
+  FERRY_VERSION="$(ferry_runtime_version)" "$here/bin/ferry-cri" \
+    --endpoint "$FERRY_SOCK" --state "$FERRY_RUN/cri" --kernel "$KERNEL" \
+    --pod-subnet auto --pod-cpus "$POD_CPUS" --pod-memory-mib "$POD_MEMORY_MIB" \
+    --exec-socket "$FERRY_EXEC_SOCK" --streamer-control "$FERRY_STREAMER_SOCK" \
+    --nft-bundle "$here/guest/nft" --proxyd-socket "$FERRY_PROXYD_SOCK" \
+    --service-cidr "$SERVICE_CIDR" \
+    --kubelet-root "$FERRY_RUN/kubelet" --storage-root "$FERRY_HOME/volumes" \
+    ${FERRY_HOST_PATH_ROOTS:+--host-path-roots "$FERRY_HOST_PATH_ROOTS"} \
+    --netpol-socket "$FERRY_NETPOL_SOCK" --gpud-socket "$FERRY_GPUD_SOCK" \
+    --cni "$here/bin/ferry-cni" \
+    --cni-host-plugins "$here/ferry-cni/plugins/host" \
+    --cni-guest-plugins "$here/ferry-cni/plugins/guest" \
+    --cluster-cidr "$CLUSTER_CIDR" --node-index "$index" \
+    --relay-port "$RELAY_PORT" --peers-file "$PEERS_FILE" \
+    --machine-switch "127.0.0.1:$MACHINE_RELAY_PORT" \
+    --relay-endpoint "$LAN_IP:$RELAY_PORT" \
+    $(netd_flag) \
+    >"$FERRY_RUN/logs/ferry-cri.log" 2>&1 &
+  echo $! > "$FERRY_RUN/ferry-cri.pid"
+  ferry_await 260 grep -q "serving" "$FERRY_RUN/logs/ferry-cri.log" \
+    || { bad "the runtime did not start"; tail -5 "$FERRY_RUN/logs/ferry-cri.log"; return 1; }
+  ok "runtime on $(node_slice "$index"), flannel vxlan at $FERRY_FLANNEL_BIND:$FERRY_FLANNEL_PORT"
+
+  ferry_await 120 test -s "$data/agent/kubelet.kubeconfig" \
+    || { bad "the k3s agent did not get a kubelet credential"; tail -8 "$FERRY_RUN/logs/k3s-agent.log"; return 1; }
+  ln -sf "$data/agent/kubelet.kubeconfig" "$FERRY_RUN/kubelet.conf"
+  ok "joined by k3s's agent (log: $FERRY_RUN/logs/k3s-agent.log)"
+  k3s_version_check
+
+  ferry_await 120 test -s "$FERRY_POD_CIDR_FILE" \
+    || { bad "k3s never gave this node a pod CIDR"; tail -8 "$FERRY_RUN/logs/k3s-agent.log"; return 1; }
+  local cidr; cidr="$(cat "$FERRY_POD_CIDR_FILE")"
+  if [ "$cidr" != "$expected" ]; then
+    # The prediction was wrong (a deleted node moved the allocator on). The
+    # node keeps the CIDR it was given, so a second start predicts it exactly.
+    if [ "$attempt" = 1 ]; then
+      warn "k3s gave this node $cidr, not $expected; starting again on $cidr"
+      stop_k3s_node
+      start_worker_k3s "$name" "$server" 2
+      return
+    fi
+    bad "k3s gave this node $cidr, but its runtime is on $expected"
+    return 1
+  fi
+  ok "k3s gave this node $cidr, the slice its runtime is on"
+
+  "$here/bin/ferry-streamer" --listen "$FERRY_STREAM_ADDR" \
+    --exec-socket "$FERRY_EXEC_SOCK" --control "$FERRY_STREAMER_SOCK" \
+    --kubeconfig "$FERRY_RUN/kubelet.conf" \
+    --node-name "$name" --relay-endpoint "$LAN_IP:$RELAY_PORT" \
+    --peers-file "$PEERS_FILE" --gpud-socket "$FERRY_GPUD_SOCK" \
+    >"$FERRY_RUN/logs/ferry-streamer.log" 2>&1 &
+  echo $! > "$FERRY_RUN/ferry-streamer.pid"
+  ferry_await 15 test -S "$FERRY_STREAMER_SOCK"
+
+  # k3s's agent writes kube-proxy a credential of its own, and ferry-proxyd
+  # is the kube-proxy here.
+  if [ -x "$here/bin/ferry-proxyd" ]; then
+    local gateway; gateway="$(cat "$FERRY_RUN/cri/gateway" 2>/dev/null || echo "$LAN_IP")"
+    : > "$FERRY_RUN/logs/ferry-proxyd.log"
+    start_proxyd "$data/agent/kubeproxy.kubeconfig" "$gateway" "$name" \
+      && ok "Service rules rendered by kube-proxy $(ferry_proxyd_version 2>/dev/null)" \
+      || warn "ferry-proxyd did not start; Services will not route on this node"
+  fi
+
+  advertise_gpu "$name" "$FERRY_RUN/kubelet.conf"
+
+  # A node may read Services and EndpointSlices on k3s, which is all
+  # NodePort and LoadBalancer need.
+  local lb="$LAN_IP"; [ "$lb" = "127.0.0.1" ] && lb=""
+  if [ -x "$here/bin/ferry-proxy" ]; then
+    "$here/bin/ferry-proxy" --kubeconfig "$FERRY_RUN/kubelet.conf" \
+      --node-ports --node-name "$name" \
+      --host-ports "$FERRY_RUN/cri/hostports" --netpol-socket "$FERRY_NETPOL_SOCK" \
+      ${lb:+--load-balancer-ip "$lb"} \
+      >"$FERRY_RUN/logs/ferry-proxy.log" 2>&1 &
+    echo $! > "$FERRY_RUN/ferry-proxy.pid"
+    ok "NodePort on this Mac${lb:+, LoadBalancer at $lb}"
+  fi
+
+  # Claims and NetworkPolicy need what a node is not given on k3s, so they
+  # run only once the cluster's admin has applied 'ferry k3s grant'.
+  if k3s_granted "$FERRY_RUN/kubelet.conf"; then
+    if [ -x "$here/bin/ferry-netpol" ]; then
+      rm -f "$FERRY_NETPOL_SOCK"
+      "$here/bin/ferry-netpol" --kubeconfig "$FERRY_RUN/kubelet.conf" \
+        --socket "$FERRY_NETPOL_SOCK" --cluster-cidr "$CLUSTER_CIDR" \
+        >"$FERRY_RUN/logs/ferry-netpol.log" 2>&1 &
+      echo $! > "$FERRY_RUN/ferry-netpol.pid"
+      ferry_await 15 test -S "$FERRY_NETPOL_SOCK"
+      netpol_verdict "compiled on this Mac"
+    fi
+    if [ -x "$here/bin/ferry-storage" ]; then
+      "$here/bin/ferry-storage" --kubeconfig "$FERRY_RUN/kubelet.conf" \
+        --node-name "$name" --root "$FERRY_HOME/volumes" --default=false \
+        >"$FERRY_RUN/logs/ferry-storage.log" 2>&1 &
+      echo $! > "$FERRY_RUN/ferry-storage.pid"
+      ok "PersistentVolumeClaims of class ferry-local bind to $FERRY_HOME/volumes"
+    fi
+  else
+    warn "NetworkPolicies NOT enforced and no ferry-local claims on this node: k3s has not granted them"
+    echo "      Print the grant here and have the cluster's admin apply it, then join again:"
+    echo "        ferry k3s grant $name | kubectl apply -f -     # with the k3s admin kubeconfig"
+  fi
+
+  # Not joined until the node says it is Ready. Before that the API server
+  # cannot reach the kubelet through k3s's tunnel (logs and exec are a 502),
+  # and pods left from before a 'ferry down' still show Running while their
+  # VMs are being made again.
+  # Ready from this kubelet, that is: a node rejoined within the node
+  # controller's grace period still shows the Ready of the one before, so
+  # the heartbeat has to be newer than this join. RFC 3339 in UTC sorts as text.
+  node_ready() {
+    local ready
+    ready="$(KUBECONFIG="$FERRY_RUN/kubelet.conf" kubectl get node "$name" \
+      -o jsonpath='{range .status.conditions[?(@.type=="Ready")]}{.status} {.lastHeartbeatTime}{end}' 2>/dev/null)"
+    [ "${ready%% *}" = True ] && [[ "${ready#* }" > "$joined_at" ]]
+  }
+  if ferry_await 120 node_ready; then
+    ok "node $name Ready"
+  else
+    warn "node $name is not Ready yet; see $FERRY_RUN/logs/k3s-agent.log"
+  fi
+
+  echo
+  bold "joined $server as $name"
+}
+
+# What a k3s cluster has to grant a Mac for claims and NetworkPolicy, which a
+# node's own credential cannot do there: create PersistentVolumes, and read
+# policies, pods and namespaces. Printed for the cluster's admin to apply,
+# because a Mac that joined holds no credential that could apply it.
+#
+# PersistentVolume create and delete is more than it sounds. A node that may
+# create any PV may create a hostPath PV of / pinned to a Linux node, and read
+# that node's disk through a pod. So the grant comes with an admission policy
+# that holds this Mac's node to its own kind of volume: a hostPath beneath its
+# volumes directory, pinned to this Mac and nothing else. The same for delete,
+# so it cannot remove anyone else's.
+cmd_k3s_grant() { # [node-name]
+  local name="${1:-$(cat "$FERRY_RUN/node-name" 2>/dev/null || hostname -s | tr '[:upper:]' '[:lower:]')}"
+  local root="$FERRY_HOME/volumes" user
+  user="system:node:$name"
+  case "$name$root" in *"'"*|*'"'*|*'\'*) bad "the node name or $root contains a quote"; return 1 ;; esac
+  cat <<EOF
+# ferry: what k3s grants the Mac node $name, for PersistentVolumeClaims on it
+# (ferry-storage) and NetworkPolicy for its pods (ferry-netpol).
+#   kubectl apply -f <this file>
+# or put it in /var/lib/rancher/k3s/server/manifests/ on the server.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata: {name: ferry-local}
+provisioner: ferry.dev/local
+volumeBindingMode: WaitForFirstConsumer
+reclaimPolicy: Delete
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: ferry-mac}
+rules:
+- apiGroups: [""]
+  resources: [persistentvolumes]
+  verbs: [get, list, watch, create, delete]
+- apiGroups: [""]
+  resources: [persistentvolumeclaims]
+  verbs: [get, list, watch]
+- apiGroups: [storage.k8s.io]
+  resources: [storageclasses]
+  verbs: [get, list, watch]
+- apiGroups: [""]
+  resources: [pods, namespaces, nodes]
+  verbs: [list, watch]
+- apiGroups: [networking.k8s.io]
+  resources: [networkpolicies]
+  verbs: [list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: ferry-mac-$name}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: ferry-mac}
+subjects:
+- {apiGroup: rbac.authorization.k8s.io, kind: User, name: "$user"}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata: {name: ferry-mac-volumes-$name}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: [v1]
+      operations: [CREATE, UPDATE, DELETE]
+      resources: [persistentvolumes]
+  matchConditions:
+  - name: this-mac
+    expression: "request.userInfo.username == '$user'"
+  variables:
+  - name: pv
+    expression: "request.operation == 'DELETE' ? oldObject : object"
+  validations:
+  - expression: >-
+      variables.pv.spec.storageClassName == 'ferry-local' &&
+      has(variables.pv.spec.hostPath) &&
+      variables.pv.spec.hostPath.path.startsWith('$root/') &&
+      !variables.pv.spec.hostPath.path.contains('/..') &&
+      has(variables.pv.spec.nodeAffinity) && has(variables.pv.spec.nodeAffinity.required) &&
+      size(variables.pv.spec.nodeAffinity.required.nodeSelectorTerms) > 0 &&
+      variables.pv.spec.nodeAffinity.required.nodeSelectorTerms.all(t,
+        !has(t.matchFields) && has(t.matchExpressions) && size(t.matchExpressions) == 1 &&
+        t.matchExpressions[0].key in ['ferry.dev/host', 'kubernetes.io/hostname'] &&
+        t.matchExpressions[0].operator == 'In' && t.matchExpressions[0].values == ['$name'])
+    message: "a Mac's node may only make and remove its own volumes: ferry-local hostPaths beneath $root, pinned to $name"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: {name: ferry-mac-volumes-$name}
+spec:
+  policyName: ferry-mac-volumes-$name
+  validationActions: [Deny]
+EOF
+}
+
+# Whether the cluster has granted this Mac what cmd_k3s_grant prints.
+k3s_granted() { # kubeconfig
+  KUBECONFIG="$1" kubectl auth can-i create persistentvolumes >/dev/null 2>&1 \
+    && KUBECONFIG="$1" kubectl auth can-i list networkpolicies -A >/dev/null 2>&1
+}
+
+# A k3s join is kept, unlike a ferry one. The agent's certificates and node
+# password are in $FERRY_HOME/k3s, which survives a reboot, so with the server
+# and the token kept beside them 'ferry up' -- and so 'ferry restart' and the
+# login agent -- joins again as the same node.
+K3S_JOIN_FILE="$FERRY_HOME/k3s-join"
+K3S_TOKEN_FILE="$FERRY_HOME/k3s/token"
+k3s_join_save() { # server name token
+  mkdir -p "$(dirname "$K3S_TOKEN_FILE")" || return 1
+  # The node token admits a node to the cluster, so only this user reads it,
+  # and it reaches the agent as a file rather than in its arguments.
+  (umask 077; printf '%s\n' "$3" > "$K3S_TOKEN_FILE.new") && mv -f "$K3S_TOKEN_FILE.new" "$K3S_TOKEN_FILE" || return 1
+  {
+    echo "server $1"
+    echo "name $2"
+    # Only an address that was asked for; otherwise each start finds the
+    # Mac's address on the network it is on then.
+    [ -n "${FERRY_LAN_IP:-}" ] && echo "lan-ip $FERRY_LAN_IP"
+  } > "$K3S_JOIN_FILE"
+}
+k3s_join_field() { awk -v k="$1" '$1 == k {print $2}' "$K3S_JOIN_FILE" 2>/dev/null; }
+k3s_join_set() { # key value
+  local tmp="$K3S_JOIN_FILE.new"
+  { awk -v k="$1" '$1 != k' "$K3S_JOIN_FILE" 2>/dev/null; echo "$1 $2"; } > "$tmp" && mv -f "$tmp" "$K3S_JOIN_FILE"
+}
+is_k3s_worker() {
+  [ "$(cat "$FERRY_HOME/role" 2>/dev/null)" = worker ] && [ -s "$K3S_JOIN_FILE" ] && [ -s "$K3S_TOKEN_FILE" ]
+}
+# 'ferry up' on a Mac that joined k3s: the same join again.
+k3s_rejoin() {
+  if running k3s-agent || running ferry-cri; then
+    bad "already up -- 'ferry down' first"; return 1
+  fi
+  local lan; lan="$(k3s_join_field lan-ip)"
+  [ -n "$lan" ] && [ -z "${FERRY_LAN_IP:-}" ] && LAN_IP="$lan"
+  NODE_NAME="$(k3s_join_field name)"
+  clear_stopped
+  bold "joining $(k3s_join_field server) again as $NODE_NAME"
+  start_worker_k3s "$NODE_NAME" "$(k3s_join_field server)"
+}
+
+# Kubernetes' skew policy, against the server this Mac joined: a kubelet may
+# be up to three minors older than the API server and never newer, and k3s
+# expects its agents on the server's own minor. Said, not refused: the
+# agent and the kubelet have already registered by the time this can ask.
+k3s_version_check() {
+  local server kubelet agent sm km am
+  server="$(KUBECONFIG="$FERRY_RUN/kubelet.conf" kubectl version -o json 2>/dev/null \
+    | sed -n 's/.*"gitVersion": *"\([^"]*\)".*/\1/p' | tail -1)"
+  [ -n "$server" ] || { warn "could not ask the server its version"; return 0; }
+  kubelet="$("$here/bin/kubelet" --version 2>/dev/null | awk '{print $2}')"
+  agent="$("$(cat "$FERRY_RUN/k3s-agent.path" 2>/dev/null)" --version 2>/dev/null | head -1 | awk '{print $3}')"
+  minor() { echo "$1" | sed -n 's/^v[0-9]*\.\([0-9]*\)\..*/\1/p'; }
+  sm="$(minor "$server")"; km="$(minor "$kubelet")"; am="$(minor "$agent")"
+  if [ -n "$km" ] && [ "$km" -gt "$sm" ]; then
+    warn "this Mac's kubelet $kubelet is newer than the server's $server, which Kubernetes does not support"
+  elif [ -n "$km" ] && [ $(( sm - km )) -gt 3 ]; then
+    warn "this Mac's kubelet $kubelet is more than three minors older than the server's $server"
+  fi
+  if [ -n "$am" ] && [ "$am" != "$sm" ]; then
+    warn "the k3s agent here is $agent and the server is $server: this ferry offers no agent for v1.$sm (in a checkout: ./build-k3s-agent.sh v1.$sm)"
+  else
+    ok "server $server, agent $agent, kubelet $kubelet"
+  fi
+}
+
+# What the agent has been refused that waiting will not change, if anything.
+# Each was seen: a node name another node password holds (after a purge), a
+# token k3s cannot parse, and a token it does not accept ("not authorized").
+# The agent retries all three forever; one that exited says why in its last
+# fatal line.
+k3s_agent_refused() {
+  local log="$FERRY_RUN/logs/k3s-agent.log" line
+  if grep -q "Node password rejected" "$log" 2>/dev/null; then
+    echo "another node of that name is registered, with another node password"
+  elif line="$(grep -m1 -o 'Failed to validate connection to cluster[^"]*' "$log" 2>/dev/null)"; then
+    echo "$line"
+  elif grep -q "retrieve configuration from server: not authorized" "$log" 2>/dev/null; then
+    echo "the server did not accept the token"
+  elif ! running k3s-agent && line="$(grep 'level=fatal' "$log" 2>/dev/null | tail -1 | sed 's/.*msg="\(.*\)"$/\1/')" && [ -n "$line" ]; then
+    echo "$line"
+  else
+    return 1
+  fi
+}
+k3s_refusal_advice() { # name
+  if grep -q "Node password rejected" "$FERRY_RUN/logs/k3s-agent.log" 2>/dev/null; then
+    echo "      If that node was this Mac before a 'ferry down --purge', the cluster's admin"
+    echo "      removes it, and this Mac joins again:  kubectl delete node $1"
+    echo "      Otherwise join under another name:     ferry join --k3s ... --node-name <name>"
+  else
+    echo "      The token is the server's: sudo cat /var/lib/rancher/k3s/server/node-token"
+  fi
+}
+
+# --- which agent and kubelet --------------------------------------------------
+#
+# k3s expects its agents on the server's minor, and a kubelet may not be newer
+# than the API server. A checkout builds agents into bin/k3s-agents/<minor>/
+# (build-k3s-agent.sh); a release offers one per minor as a download of its
+# own, fetched the first time a server of that minor is joined. The kubelet
+# comes from ferry's own Kubernetes store, which a release fetches the same way.
+
+# The minors an agent is offered for, oldest first.
+k3s_agents_offered() {
+  local listed="" v
+  if is_release; then listed="$(sed -n 's/^k3s-agents=//p' "$here/VERSION" | head -1)"
+  else for v in $FERRY_RELEASE_K3S_VERSIONS; do listed="$listed ${v%.*}"; done; fi
+  { for v in $listed; do echo "$v"; done
+    for v in "$(ferry_root)"/bin/k3s-agents/v*/; do
+      [ -x "$v/ferry-k3s-agent" ] && basename "$v"
+    done
+  } 2>/dev/null | sort -uV
+}
+
+# The newest of a list (stdin) that is not newer than a minor.
+newest_not_after() { # minor
+  awk -v want="$1" '
+    function n(v,  a) { split(substr(v, 2), a, "."); return a[1] * 1000 + a[2] }
+    n($0) <= n(want) { best = $0 } END { if (best != "") print best }'
+}
+
+# The agent binary for the server's minor: that minor's, or the newest older
+# one, which k3s tolerates; built or fetched as needed.
+k3s_agent_for() { # server-minor
+  local m path
+  m="$(k3s_agents_offered | newest_not_after "$1")"
+  [ -n "$m" ] || { bad "no k3s agent here for a $1 server or older; offered: $(k3s_agents_offered | tr '\n' ' ')"; return 1; }
+  [ "$m" = "$1" ] || warn "no k3s agent for $1 here; using $m's, which k3s accepts against a newer server"
+  path="$(ferry_k3s_agent_dir "$m")/ferry-k3s-agent"
+  if [ ! -x "$path" ]; then
+    if is_release; then k3s_fetch_agent "$m" >&2 || return 1
+    else bad "no k3s agent built for $m -- run: ./build-k3s-agent.sh $m"; return 1; fi
+  fi
+  echo "$path"
+}
+
+# The kubelet for the server's minor: ferry's of that minor, or the newest
+# older one ferry has; never newer than the server.
+k3s_kubelet_for() { # server-minor
+  local m v
+  m="$(ferry_k8s_available | sed -n 's/^\(v[0-9]*\.[0-9]*\)\..*/\1/p' | sort -uV | newest_not_after "$1")"
+  [ -n "$m" ] || { bad "ferry has no kubelet for a Kubernetes $1 server or older"; return 1; }
+  v="$(ferry_resolve_k8s_version "$m")" || return 1
+  if ! ferry_version_complete "$v"; then
+    if is_release; then ferry_fetch_k8s_version "$v" >&2 || return 1
+    else bad "Kubernetes $v is not built -- run: ./ferry build --kubernetes-version $v --kubernetes-only"; return 1; fi
+  fi
+  echo "$(ferry_version_dir "$v")/kubelet"
+}
+
+# Download one minor's agent into a release's store, verified against the
+# checksum beside it, the way ferry_fetch_k8s_version fetches a Kubernetes.
+k3s_fetch_agent() { # minor
+  local m="$1" release; release="$(ferry_release_version)" || return 1
+  local name="ferry-$release-k3s-agent-$m-darwin-arm64.tar.gz"
+  local base="${FERRY_DOWNLOAD_BASE:-https://github.com/${FERRY_REPO:-imaustink/ferry}/releases/download/$release}"
+  local tmp; tmp="$(mktemp -d)"
+  echo "  downloading the k3s $m agent for ferry $release"
+  if ! curl -fL --progress-bar -o "$tmp/$name" "$base/$name" \
+     || ! curl -sfL -o "$tmp/$name.sha256" "$base/$name.sha256"; then
+    rm -rf "$tmp"; bad "could not download $base/$name"; return 1
+  fi
+  local want got
+  want="$(awk '{print $1}' "$tmp/$name.sha256")"
+  got="$(shasum -a 256 "$tmp/$name" | awk '{print $1}')"
+  if [ -z "$want" ] || [ "$want" != "$got" ]; then
+    rm -rf "$tmp"; bad "checksum mismatch for $name"; return 1
+  fi
+  if ! tar -xzf "$tmp/$name" -C "$tmp" || [ ! -x "$tmp/k3s-agent-$m/ferry-k3s-agent" ]; then
+    rm -rf "$tmp"; bad "$name did not unpack to k3s-agent-$m/"; return 1
+  fi
+  # Staged under its own name and moved into place, so two profiles fetching
+  # at once leave one whole copy.
+  local dir; dir="$(ferry_k3s_agent_dir "$m")"
+  mkdir -p "$(dirname "$dir")"
+  local partial="$dir.partial.$$"
+  rm -rf "$partial"; mv "$tmp/k3s-agent-$m" "$partial"
+  if [ -x "$dir/ferry-k3s-agent" ]; then rm -rf "$partial"; else rm -rf "$dir"; mv "$partial" "$dir"; fi
+  rm -rf "$tmp"
+  ok "k3s agent $(cat "$dir/VERSION" 2>/dev/null || echo "$m")"
+}
+
+# Stops what start_worker_k3s has started so far, for a second start.
+stop_k3s_node() {
+  local component pidfile pid
+  for component in k3s-agent kubelet ferry-cri ferry-gpud; do
+    pidfile="$FERRY_RUN/$component.pid"
+    [ -f "$pidfile" ] || continue
+    pid="$(cat "$pidfile")"; rm -f "$pidfile"
+    kill -TERM "$pid" 2>/dev/null || continue
+    ferry_await_exit "$pid" || kill -KILL "$pid" 2>/dev/null
+  done
 }
 
 # The /24 of the cluster CIDR an index owns. For saying so out loud; ferry-cri
@@ -5147,7 +5730,34 @@ ferry_builder_memory_gib() {
   echo "$quarter"
 }
 
-ferry_kubectl() { KUBECONFIG="$FERRY_HOME/admin.conf" kubectl -n "$FERRY_BUILDER_NS" "$@"; }
+ferry_kubectl() { KUBECONFIG="$(ferry_builder_kubeconfig)" kubectl -n "$FERRY_BUILDER_NS" "$@"; }
+
+# The credential the builder pod is made with. A Mac that joined k3s holds
+# only its node's, which may not create pods, so it is the person's own
+# kubeconfig for that cluster: FERRY_K3S_KUBECONFIG, or kubectl's usual one.
+ferry_builder_kubeconfig() {
+  if is_k3s_worker; then echo "${FERRY_K3S_KUBECONFIG:-${KUBECONFIG:-$HOME/.kube/config}}"
+  else echo "$FERRY_HOME/admin.conf"; fi
+}
+
+# Where the builder runs. On ferry's own cluster the ferry-vm RuntimeClass
+# puts it in a VM of its own. On k3s there is no such class, so it is pinned
+# to this Mac, through the taint that keeps other pods off it: buildctl talks
+# to it at its pod address, which this Mac reaches.
+ferry_builder_placement() {
+  if is_k3s_worker; then
+    cat <<YAML
+  nodeSelector:
+    kubernetes.io/hostname: $(k3s_join_field name)
+  tolerations:
+    - key: ferry.dev/mac
+      operator: Exists
+      effect: NoSchedule
+YAML
+  else
+    echo "  runtimeClassName: ferry-vm"
+  fi
+}
 
 ferry_builder_ip() {
   ferry_kubectl get pod "$FERRY_BUILDER_POD" -o jsonpath='{.status.podIP}' 2>/dev/null
@@ -5204,7 +5814,7 @@ ferry_builder_up() {
   # from before the class existed does not have it until its next 'ferry up'.
   # Quietly, because a joined Mac's credentials cannot install it and a
   # control plane that is current already has.
-  install_runtime_classes >/dev/null 2>&1
+  is_k3s_worker || install_runtime_classes >/dev/null 2>&1
   echo "  starting the builder ($cpus cpu, ${mem} GiB)"
   # The policy goes on with the pod, in one apply, so there is no window where
   # the builder is up and unprotected.
@@ -5256,7 +5866,7 @@ spec:
   # A VM of its own, whatever the cluster's default: buildkitd is privileged,
   # and a privileged pod on a machine shares that machine's kernel with every
   # other pod on it. It is also sized from the Mac, not from a machine.
-  runtimeClassName: ferry-vm
+$(ferry_builder_placement)
   containers:
     - name: buildkitd
       image: $FERRY_BUILDKIT_IMAGE
@@ -5987,7 +6597,8 @@ cmd_down() {
   # had already died, or had to be killed -- leaves ferry-netd holding the
   # subnet for the next start. See start_netd.
   local cri_stop=unclean
-  for component in kubelet ferry-cri ferry-streamer ferry-proxyd ferry-netpol ferry-storage ferry-gpud ferry-registry; do
+  # k3s-agent (experiment 45) runs the kubelet as its child, so it goes first.
+  for component in k3s-agent kubelet ferry-cri ferry-streamer ferry-proxyd ferry-netpol ferry-storage ferry-gpud ferry-registry; do
     pidfile="$FERRY_RUN/$component.pid"
     [ -f "$pidfile" ] || continue
     pid="$(cat "$pidfile")"
@@ -6077,6 +6688,19 @@ cmd_down() {
     if [ -f "$MACHINES_MARKER" ]; then
       rm -f "$MACHINES_MARKER"
       echo "  machines are off again; 'ferry machines enable' after the next 'ferry up'"
+    fi
+    # A Mac that joined k3s forgets the join: the server, the node token, and
+    # the agent's certificates and node password. The node object is the
+    # cluster's, and this Mac has no credential left that could remove it.
+    if is_k3s_worker; then
+      local k3s_server k3s_name
+      k3s_server="$(k3s_join_field server)"; k3s_name="$(k3s_join_field name)"
+      [ -n "${FERRY_HOME:-}" ] && [ "$FERRY_HOME" != "/" ] && [ "$FERRY_HOME" != "$HOME" ] \
+        && rm -rf "${FERRY_HOME:?}/k3s"
+      rm -f "$K3S_JOIN_FILE" "$FERRY_HOME/role"
+      ok "left k3s at $k3s_server"
+      echo "  the node is still in that cluster; its admin removes it with: kubectl delete node $k3s_name"
+      echo "  (until then, joining again as $k3s_name needs this Mac's old node password, now deleted)"
     fi
     ok "cluster data purged"
     kubeconfig_forget
@@ -6459,7 +7083,7 @@ cmd_service_run() {
   # Calling cmd_up here would be much worse than doing nothing: it would start a
   # *control plane* on a machine that is supposed to be a worker, with its own
   # etcd and its own idea of the cluster.
-  if [ "$(cat "$FERRY_HOME/role" 2>/dev/null)" = worker ] && [ ! -f "$FERRY_RUN/kubelet.conf" ]; then
+  if [ "$(cat "$FERRY_HOME/role" 2>/dev/null)" = worker ] && [ ! -f "$FERRY_RUN/kubelet.conf" ] && ! is_k3s_worker; then
     echo "this Mac joined a cluster on another, and a worker's credentials live"
     echo "in $FERRY_RUN, which does not survive a reboot."
     echo "Rejoin from a Terminal window on this Mac:"
@@ -6848,6 +7472,29 @@ cmd_status() {
   local other
   if running kubelet && other="$(ferry_started_by_other)"; then
     warn "running $other, not $(ferry_release_version) -- restart onto it: ferry down && ferry up"
+  fi
+  # A Mac that joined k3s has no control plane, and the cluster's settings
+  # are the server's; what is this Mac's is the agent and the runtime.
+  if is_k3s_worker; then
+    echo "  k3s        joined $(k3s_join_field server) as $(k3s_join_field name)"
+    [ -f "$FERRY_RUN/k3s-agent.pid" ] && echo "  agent      $("$(cat "$FERRY_RUN/k3s-agent.path" 2>/dev/null)" --version 2>/dev/null | head -1 | awk '{print $3}')"
+    if running k3s-agent; then ok "k3s-agent (pid $(cat "$FERRY_RUN/k3s-agent.pid"))"
+    else bad "k3s-agent"; fi
+    for component in ferry-cri ferry-streamer ferry-proxyd ferry-gpud kubelet ferry-proxy; do
+      if running "$component"; then ok "$component (pid $(cat "$FERRY_RUN/$component.pid"))"
+      else bad "$component"; fi
+    done
+    for component in ferry-netpol ferry-storage; do
+      if running "$component"; then ok "$component (pid $(cat "$FERRY_RUN/$component.pid"))"
+      else warn "$component not running -- needs 'ferry k3s grant' applied to the cluster"; fi
+    done
+    running ferry-netd && ok "ferry-netd (pid $(cat "$FERRY_RUN/ferry-netd.pid")), holding the pod network"
+    if ! running ferry-cri && running kubelet && ! was_stopped; then
+      warn "ferry-cri has stopped and the node cannot run pods"
+      echo "      Fix:  ferry restart"
+    fi
+    echo "  $(count_vms) virtual machines on this Mac, from any app"
+    return 0
   fi
   if [ -f "$FERRY_CONFIG" ]; then echo "  config     $FERRY_CONFIG"
   else echo "  config     none -- defaults; 'ferry init' to choose"; fi
@@ -7559,6 +8206,11 @@ case "${1:-}" in
               esac ;;
   token)      shift; case "${1:-}" in create|"") cmd_token_create ;; *) bad "usage: ferry token create"; exit 2 ;; esac ;;
   join)       shift; cmd_join "$@" ;;
+  k3s)        shift
+              case "${1:-}" in
+                grant) shift; cmd_k3s_grant "$@" ;;
+                *) bad "usage: ferry k3s grant [node-name]"; exit 2 ;;
+              esac ;;
   node)       shift
               case "${1:-}" in
                 add) shift; cmd_node_add "$@" ;;
