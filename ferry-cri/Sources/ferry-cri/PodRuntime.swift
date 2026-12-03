@@ -89,7 +89,7 @@ struct RuntimeConfig: Sendable {
     var podReadAheadKB: Int = ReadAhead.defaultKB
     /// Which Mac directories a pod's mounts may come from. The default allows
     /// none. See HostPathPolicy.swift.
-    var hostPaths = HostPathPolicy(kubeletRoot: nil, storageRoot: nil, ownerRoots: [])
+    var hostPaths = HostPathPolicy(kubeletRoot: nil, storageRoot: nil, claimsRoot: nil, ownerRoots: [])
 }
 
 enum RuntimeFailure: Error, CustomStringConvertible {

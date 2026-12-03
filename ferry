@@ -1973,8 +1973,8 @@ cmd_up() {
 
   FERRY_VERSION="$(ferry_runtime_version)" "$here/bin/ferry-cri" \
     --endpoint "$FERRY_SOCK" --state "$FERRY_RUN/cri" --kernel "$KERNEL" \
-    --kubelet-root "$FERRY_RUN/kubelet" --storage-root "$FERRY_HOME/volumes" \
-    ${FERRY_HOST_PATH_ROOTS:+--host-path-roots "$FERRY_HOST_PATH_ROOTS"} \
+    --kubelet-root "$FERRY_RUN/kubelet" --storage-root "$FERRY_HOME/volumes" --claims-root "$FERRY_HOME/volume-claims" \
+    --host-path-roots "$(ferry_host_path_roots)" \
     --pod-subnet "$POD_SUBNET" --pod-cpus "$POD_CPUS" --pod-memory-mib "$POD_MEMORY_MIB" \
     ${FERRY_POD_READAHEAD_KB:+--pod-read-ahead-kb "$FERRY_POD_READAHEAD_KB"} \
     --exec-socket "$FERRY_EXEC_SOCK" --streamer-control "$FERRY_STREAMER_SOCK" \
@@ -2929,7 +2929,7 @@ node_layout_id() {
 start_storage() {
   [ -x "$here/bin/ferry-storage" ] || { warn "ferry-storage not built; PersistentVolumeClaims will stay Pending"; return 0; }
   "$here/bin/ferry-storage" --kubeconfig "$FERRY_HOME/admin.conf" \
-    --node-name "$NODE_NAME" --root "$FERRY_HOME/volumes" \
+    --node-name "$NODE_NAME" --root "$FERRY_HOME/volumes" --claims-dir "$FERRY_HOME/volume-claims" \
     $(kernel_attaches_disks && echo "--block-class $BLOCK_CLASS") \
     >"$FERRY_RUN/logs/ferry-storage.log" 2>&1 &
   echo $! > "$FERRY_RUN/ferry-storage.pid"
@@ -3180,8 +3180,8 @@ cmd_node_add() {
   # holding a peer per node on the Mac rather than one.
   FERRY_VERSION="$(ferry_runtime_version)" "$here/bin/ferry-cri" \
     --endpoint "$sock" --state "$run/cri" --kernel "$KERNEL" \
-    --kubelet-root "$run/kubelet" --storage-root "$FERRY_HOME/volumes" \
-    ${FERRY_HOST_PATH_ROOTS:+--host-path-roots "$FERRY_HOST_PATH_ROOTS"} \
+    --kubelet-root "$run/kubelet" --storage-root "$FERRY_HOME/volumes" --claims-root "$FERRY_HOME/volume-claims" \
+    --host-path-roots "$(ferry_host_path_roots)" \
     --pod-subnet auto --pod-cpus "$POD_CPUS" --pod-memory-mib "$POD_MEMORY_MIB" \
     ${FERRY_POD_READAHEAD_KB:+--pod-read-ahead-kb "$FERRY_POD_READAHEAD_KB"} \
     --exec-socket "$exec_sock" --streamer-control "$streamer_sock" \
@@ -3660,8 +3660,8 @@ start_worker() { # name index server(host:port)
 
   FERRY_VERSION="$(ferry_runtime_version)" "$here/bin/ferry-cri" \
     --endpoint "$FERRY_SOCK" --state "$FERRY_RUN/cri" --kernel "$KERNEL" \
-    --kubelet-root "$FERRY_RUN/kubelet" --storage-root "$FERRY_HOME/volumes" \
-    ${FERRY_HOST_PATH_ROOTS:+--host-path-roots "$FERRY_HOST_PATH_ROOTS"} \
+    --kubelet-root "$FERRY_RUN/kubelet" --storage-root "$FERRY_HOME/volumes" --claims-root "$FERRY_HOME/volume-claims" \
+    --host-path-roots "$(ferry_host_path_roots)" \
     --pod-subnet auto --pod-cpus "$POD_CPUS" --pod-memory-mib "$POD_MEMORY_MIB" \
     ${FERRY_POD_READAHEAD_KB:+--pod-read-ahead-kb "$FERRY_POD_READAHEAD_KB"} \
     --exec-socket "$FERRY_EXEC_SOCK" --streamer-control "$FERRY_STREAMER_SOCK" \
@@ -3796,7 +3796,7 @@ EOF
   fi
   if [ -x "$here/bin/ferry-storage" ]; then
     "$here/bin/ferry-storage" --kubeconfig "$FERRY_RUN/kubelet.conf" \
-      --node-name "$name" --root "$FERRY_HOME/volumes" --default=false \
+      --node-name "$name" --root "$FERRY_HOME/volumes" --claims-dir "$FERRY_HOME/volume-claims" --default=false \
       $(kernel_attaches_disks && echo "--block-class $BLOCK_CLASS") \
       >"$FERRY_RUN/logs/ferry-storage.log" 2>&1 &
     echo $! > "$FERRY_RUN/ferry-storage.pid"
@@ -6938,20 +6938,50 @@ ferry_config_check() { # key value
     podMemoryMiB|podCPUs|maxPods|machineLimitCPUs|machineLimitMemoryGi)
                 case "$2" in ''|*[!0-9]*|0) return 1 ;; *) echo "$2" ;; esac ;;
     # The Mac directories pods may mount with hostPath, and nothing else
-    # (ferry-cri's HostPathPolicy.swift). Absolute, existing, separated by :.
+    # (ferry-cri's HostPathPolicy.swift). Absolute, existing, separated by :,
+    # and holding none of ferry's own state: offering ~ or /tmp would offer
+    # the control plane's keys and the kubelet's credentials with it.
     hostPathRoots)
-                local dir out=""
+                local dir out="" resolved held
                 local IFS=:
                 for dir in $2; do
                   case "$dir" in /*) : ;; *) return 1 ;; esac
                   [ -d "$dir" ] || return 1
-                  out="${out:+$out:}$(cd "$dir" && pwd -P)"
+                  resolved="$(cd "$dir" && pwd -P)"
+                  if held="$(ferry_dir_overlapping "$resolved")"; then
+                    bad "$dir holds or is inside ferry's own $held; offer a directory beside it instead" >&2
+                    return 1
+                  fi
+                  out="${out:+$out:}$resolved"
                 done
                 [ -n "$out" ] || return 1
                 echo "$out" ;;
     *) return 2 ;;
   esac
 }
+# Which of ferry's own directories -- any profile's home or run directory --
+# a resolved directory contains or is inside, if any.
+ferry_dir_overlapping() { # resolved-dir
+  local root="${1%/}" d r
+  for d in "$FERRY_HOME" "${FERRY_RUN:-}" "$HOME"/.ferry* /tmp/ferry-run*; do
+    [ -n "$d" ] && [ -d "$d" ] || continue
+    r="$(cd "$d" && pwd -P)"
+    case "$r/" in "$root"/*) echo "$d"; return 0 ;; esac
+    case "$root/" in "$r"/*) echo "$d"; return 0 ;; esac
+  done
+  return 1
+}
+
+# FERRY_HOST_PATH_ROOTS as ferry-cri is given it: checked as 'ferry config set'
+# checks it, since the environment can set it too. Anything wrong offers
+# nothing, and says why.
+ferry_host_path_roots() {
+  local v="${FERRY_HOST_PATH_ROOTS:-}" out
+  [ -n "$v" ] || return 0
+  if out="$(ferry_config_check hostPathRoots "$v")"; then echo "$out"
+  else warn "hostPathRoots $v is not offered: expected $(ferry_config_values hostPathRoots)" >&2; fi
+}
+
 ferry_config_values() { # key
   case "$1" in
     purpose)    echo "dev | ci | node" ;;

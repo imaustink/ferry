@@ -20,7 +20,9 @@ type provisioner struct {
 	client kubernetes.Interface
 	node   string
 	root   string
-	class  string
+	// Where each volume's namespace is recorded; see recordClaim.
+	claimsDir string
+	class     string
 	// The class whose single-writer claims are disks on machines too, not
 	// only on the Mac's node. Empty when this Mac's machines cannot take a
 	// disk after boot -- a kernel without usb-storage. See blockOnMachine.
@@ -336,7 +338,7 @@ func (p *provisioner) reclaim(ctx context.Context, obj any) {
 		klog.ErrorS(err, "Could not remove the volume directory", "path", dir)
 		return
 	}
-	_ = os.Remove(filepath.Join(p.root, claimsDir, filepath.Base(dir)))
+	_ = os.Remove(filepath.Join(p.claimsDir, filepath.Base(dir)))
 	if err := p.client.CoreV1().PersistentVolumes().Delete(ctx, volume.Name, metav1.DeleteOptions{}); err != nil {
 		klog.ErrorS(err, "Could not delete the volume", "volume", volume.Name)
 		return
@@ -344,17 +346,15 @@ func (p *provisioner) reclaim(ctx context.Context, obj any) {
 	klog.InfoS("Reclaimed", "volume", volume.Name, "path", dir)
 }
 
-// claimsDir is where each volume's namespace is recorded, one file per volume
+// recordClaim records a volume's namespace in p.claimsDir, one file per volume
 // named after it. ferry-cri shares a volume's directory into a pod only if the
-// pod's namespace is the one recorded here (ferry-cri's HostPathPolicy.swift),
-// so a pod cannot name another namespace's volume as a hostPath. It sits beside
-// the volumes rather than in them, where a pod with the volume could rewrite
-// it; a PersistentVolume's name cannot begin with a dot, so it is never a
-// volume.
-const claimsDir = ".claims"
-
+// pod's namespace is the one recorded there (ferry-cri's HostPathPolicy.swift),
+// so a pod cannot name another namespace's volume as a hostPath. The records
+// are a sibling of the volumes directory, not inside it: ferry-machined shares
+// the volumes directory into every machine, where a pod's hostPath is not
+// checked and could rewrite them.
 func (p *provisioner) recordClaim(name, namespace string) error {
-	dir := filepath.Join(p.root, claimsDir)
+	dir := p.claimsDir
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}

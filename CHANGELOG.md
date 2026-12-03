@@ -20,7 +20,10 @@ From v1.0.0, what may and may not change between releases is in
   `ferry config set hostPathRoots ~/src:/Volumes/data` (or
   `FERRY_HOST_PATH_ROOTS`), then `ferry restart`. Anything else fails to start
   with `hostPath … is not offered by this Mac`. A pod that used a hostPath on
-  purpose needs its directory offered.
+  purpose needs its directory offered. A directory that holds ferry's own
+  state (`~`, `/tmp`) cannot be offered. Not yet covered: the kubelet still
+  creates a `DirectoryOrCreate` or `FileOrCreate` hostPath on the Mac before
+  the mount is refused ([docs/GAPS.md](docs/GAPS.md)).
 
 ### Fixed
 

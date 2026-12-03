@@ -163,6 +163,7 @@ let config = RuntimeConfig(
     hostPaths: HostPathPolicy(
         kubeletRoot: { let p = option("--kubelet-root", ""); return p.isEmpty ? nil : p }(),
         storageRoot: { let p = option("--storage-root", ""); return p.isEmpty ? nil : p }(),
+        claimsRoot: { let p = option("--claims-root", ""); return p.isEmpty ? nil : p }(),
         ownerRoots: option("--host-path-roots", "").split(separator: ":").map(String.init))
 )
 
@@ -180,10 +181,13 @@ print("    state     \(config.stateDir.path())")
 print("    kernel    \(config.kernelPath)")
 print("    pod size  \(config.defaultCPUs) cpu, \(config.defaultMemoryBytes / 1024 / 1024) MiB")
 if config.hostPaths.kubeletRoot == nil {
-    print("    host mounts NONE: started without --kubelet-root, so every pod with a volume will fail")
+    print("    host mounts NONE: started without --kubelet-root, so every pod will fail to start")
 } else {
     let offered = config.hostPaths.ownerRoots
     print("    hostPath  \(offered.isEmpty ? "none offered" : offered.joined(separator: ", "))")
+    for ignored in config.hostPaths.ignoredRoots {
+        print("    hostPath  NOT offering \(ignored)")
+    }
 }
 
 let runtime = try PodRuntime(config: config)

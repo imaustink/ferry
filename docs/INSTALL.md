@@ -358,7 +358,9 @@ environment variable each: `podMemoryMiB` (`FERRY_POD_MEMORY_MIB`), `podCPUs`
 separated by `:`, and by default there are none. A pod's mounts are virtiofs
 shares served as your user, so a directory offered here can be read and
 written by any pod that names it, in any namespace. Offer the directories a
-workload needs, not your home directory. A pod's own volumes (ServiceAccount
+workload needs. A directory that holds ferry's own state, or is inside it,
+is refused, since it holds the cluster's keys and the kubelet's credentials:
+not your home directory, `/tmp` or `/`. A pod's own volumes (ServiceAccount
 tokens, ConfigMaps, Secrets, emptyDir) and its namespace's
 PersistentVolumeClaims need nothing here. A hostPath that is not offered fails
 the container with `hostPath … is not offered by this Mac`. It takes effect at
