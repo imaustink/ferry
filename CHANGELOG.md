@@ -9,6 +9,13 @@ From v1.0.0, what may and may not change between releases is in
 
 ### Added
 
+- **Disk size for machines.** `ferry config set machineDiskGi 40` gives each
+  machine Karpenter makes a 40 GiB disk for its images, containers and pod
+  storage; a hand-written Machine asks with `spec.disk: 40Gi`. The disk is
+  sparse, so it costs the Mac only what the node writes. Machines now
+  advertise `ephemeral-storage` to Karpenter, so a pod that requests it gets
+  a machine instead of staying Pending. `spec.disk` used to have to match the
+  node image's size exactly and could not change anything.
 - **Experimental: join a k3s cluster.** `ferry join --k3s --server <host>:6443
   --token <node-token>` runs k3s's own agent, built for macOS, with ferry's
   kubelet and one VM per pod. Pod networking on k3s's flannel, Services,

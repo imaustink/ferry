@@ -96,6 +96,13 @@ status:
   conditions: [...]
 ```
 
+`spec.disk`, as built, is a second disk for the node's images, containers and
+pod storage rather than a bigger root disk. The root is a clone of the node
+image, whose ext4 (`EXT4Unpacker`: sparse_super2, no resize_inode) the kernel
+will not grow online; a blank sparse disk that the node formats at first boot
+costs the same and needs nothing grown. `machineDiskGi` sets it for the
+machines Karpenter makes.
+
 `ferry-machined`, a new native macOS process alongside the control plane,
 watches these. For each one it creates a VM, unpacks the image to a disk, hands
 it a bootstrap configuration, and waits for the node to register. Delete the

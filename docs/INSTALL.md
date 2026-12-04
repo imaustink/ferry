@@ -352,7 +352,17 @@ Besides the settings above, the file takes a few that are one
 environment variable each: `podMemoryMiB` (`FERRY_POD_MEMORY_MIB`), `podCPUs`
 (`FERRY_POD_CPUS`), `maxPods` (`FERRY_MAX_PODS`), `machineLimitCPUs`
 (`FERRY_MACHINE_LIMIT_CPUS`), `machineLimitMemoryGi`
-(`FERRY_MACHINE_LIMIT_MEMORY_GI`) and `hostPathRoots` (`FERRY_HOST_PATH_ROOTS`).
+(`FERRY_MACHINE_LIMIT_MEMORY_GI`), `machineDiskGi` (`FERRY_MACHINE_DISK_GI`)
+and `hostPathRoots` (`FERRY_HOST_PATH_ROOTS`).
+
+**`machineDiskGi`** is the disk each machine Karpenter makes gets for its
+images, containers and pod storage, in GiB. It is a second disk beside the
+root one, sparse, so the Mac pays only for what the node writes. The node
+formats it at first boot and reports it as its `ephemeral-storage`, and
+Karpenter offers it, so a pod that requests more than the root disk holds gets
+a machine with room for it. Unset, all of that shares the root disk, which is
+the node image's 8 GiB. A machine declared by hand asks with `spec.disk`.
+Changing it replaces provisioned machines, the way a changed node image does.
 
 **`hostPathRoots`** is the Mac directories a pod may mount with `hostPath`,
 separated by `:`, and by default there are none. A pod's mounts are virtiofs

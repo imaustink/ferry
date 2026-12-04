@@ -258,7 +258,7 @@ ferry_config_unset() { # key
 # The settings that are one environment variable each. Read here, before
 # anything below consults the variable, and only where the environment has not
 # already said: `FERRY_POD_MEMORY_MIB=1024 ferry up` still means this run.
-FERRY_CONFIG_ENV="podMemoryMiB=FERRY_POD_MEMORY_MIB podCPUs=FERRY_POD_CPUS maxPods=FERRY_MAX_PODS machineLimitCPUs=FERRY_MACHINE_LIMIT_CPUS machineLimitMemoryGi=FERRY_MACHINE_LIMIT_MEMORY_GI hostPathRoots=FERRY_HOST_PATH_ROOTS"
+FERRY_CONFIG_ENV="podMemoryMiB=FERRY_POD_MEMORY_MIB podCPUs=FERRY_POD_CPUS maxPods=FERRY_MAX_PODS machineLimitCPUs=FERRY_MACHINE_LIMIT_CPUS machineLimitMemoryGi=FERRY_MACHINE_LIMIT_MEMORY_GI machineDiskGi=FERRY_MACHINE_DISK_GI hostPathRoots=FERRY_HOST_PATH_ROOTS"
 # Which of them the environment set, so `ferry config` can say a value is this
 # run's rather than the file's.
 FERRY_CONFIG_FROM_ENV=""
@@ -2823,6 +2823,7 @@ start_provisioner() {
   FERRY_MACHINE_LIMIT_MEMORY_GI="$MACHINE_LIMIT_MEMORY_GI" \
   FERRY_MACHINE_MAX_MEMORY_GI="$MACHINE_LIMIT_MEMORY_GI" \
   FERRY_NODE_DISK="$NODE_DISK" \
+  FERRY_MACHINE_DISK_GI="${FERRY_MACHINE_DISK_GI:-}" \
   FERRY_MACHINE_DURABILITY="${FERRY_MACHINE_DURABILITY:-$(ferry_config_get machineDurability)}" \
   FERRY_HOST_NODE="$NODE_NAME" \
   "$here/bin/ferry-karpenter" \
@@ -7571,7 +7572,7 @@ cmd_status() {
 # The file itself, and why it exists, is described where FERRY_CONFIG is set.
 
 # Every key the file may carry, in the order `ferry config` shows them.
-FERRY_CONFIG_KEYS="purpose durability defaultRuntime mergeKubeconfig machines machineDurability podMemoryMiB podCPUs maxPods machineLimitCPUs machineLimitMemoryGi hostPathRoots"
+FERRY_CONFIG_KEYS="purpose durability defaultRuntime mergeKubeconfig machines machineDurability podMemoryMiB podCPUs maxPods machineLimitCPUs machineLimitMemoryGi machineDiskGi hostPathRoots"
 
 # A value as it should be written, or a failure: 1 for a value the key does
 # not take, 2 for a key there is no such thing as.
@@ -7582,7 +7583,7 @@ ferry_config_check() { # key value
     machines|mergeKubeconfig) case "$2" in true|false) echo "$2" ;; *) return 1 ;; esac ;;
     defaultRuntime) case "$2" in ferry-vm|ferry-shared|none) echo "$2" ;; *) return 1 ;; esac ;;
     machineDurability) case "$2" in power-loss|os-crash|process-crash) echo "$2" ;; *) return 1 ;; esac ;;
-    podMemoryMiB|podCPUs|maxPods|machineLimitCPUs|machineLimitMemoryGi)
+    podMemoryMiB|podCPUs|maxPods|machineLimitCPUs|machineLimitMemoryGi|machineDiskGi)
                 case "$2" in ''|*[!0-9]*|0) return 1 ;; *) echo "$2" ;; esac ;;
     # The Mac directories pods may mount with hostPath, and nothing else
     # (ferry-cri's HostPathPolicy.swift). Absolute, existing, separated by :,
@@ -7681,6 +7682,7 @@ ferry_config_effective() { # key -> "value<TAB>source"
         podMemoryMiB) value="$POD_MEMORY_MIB" ;; podCPUs) value="$POD_CPUS" ;;
         maxPods) value="$MAX_PODS" ;; machineLimitCPUs) value="$MACHINE_LIMIT_CPUS" ;;
         machineLimitMemoryGi) value="$MACHINE_LIMIT_MEMORY_GI" ;;
+        machineDiskGi) value="${FERRY_MACHINE_DISK_GI:-image size}" ;;
         hostPathRoots) value="${FERRY_HOST_PATH_ROOTS:-none}" ;;
       esac
       case " $FERRY_CONFIG_FROM_ENV " in
@@ -7836,6 +7838,11 @@ defaultRuntime: $4
 # maxPods: $MAX_PODS
 # machineLimitCPUs: $MACHINE_LIMIT_CPUS
 # machineLimitMemoryGi: $MACHINE_LIMIT_MEMORY_GI
+
+# The disk for images, containers and pod storage on each machine Karpenter
+# makes, in GiB (FERRY_MACHINE_DISK_GI). Sparse, so the Mac pays only for what
+# a node writes. Unset keeps them on the root disk, the size of the image.
+# machineDiskGi: 32
 EOF
 }
 

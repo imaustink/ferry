@@ -199,13 +199,6 @@ func (c *controller) create(ctx context.Context, item *unstructured.Unstructured
 		image = *baseImage
 	}
 
-	// Checked before anything is created: a bootstrap token and a disk clone are
-	// side effects worth not leaving behind on a spec that cannot be met.
-	if err := checkDisk(image, diskGiB); err != nil {
-		_ = c.setStatus(ctx, item, map[string]any{"phase": "Failed", "message": err.Error()})
-		return err
-	}
-
 	token, err := c.createBootstrapToken(ctx, name)
 	if err != nil {
 		return fmt.Errorf("bootstrap token: %w", err)
@@ -219,6 +212,14 @@ func (c *controller) create(ctx context.Context, item *unstructured.Unstructured
 		if out2, err2 := exec.Command("cp", image, disk).CombinedOutput(); err2 != nil {
 			return fmt.Errorf("cloning %s: %v %s / %v %s", image, err, out, err2, out2)
 		}
+	}
+	// spec.disk is a second disk rather than a bigger root: the image's ext4
+	// cannot be grown (sparse_super2, no resize_inode; the kernel refuses to
+	// resize it online). Sparse, so it costs the Mac what the node writes, and
+	// blank -- the node formats it at first boot and keeps containerd and the
+	// kubelet on it. ferry-node attaches it when it is there.
+	if err := makeDataDisk(dataDiskPath(name), diskGiB); err != nil {
+		return err
 	}
 
 	// Asking the server rather than starting a process: one vmnet network
@@ -255,8 +256,12 @@ func (c *controller) create(ctx context.Context, item *unstructured.Unstructured
 	if durability == "" {
 		durability = "the cluster's"
 	}
-	log.Printf("machine %s: asked for %d cpu, %d MiB, disk from %s, durability %s",
-		name, cpus, memoryMiB, image, durability)
+	data := "none"
+	if diskGiB > 0 {
+		data = fmt.Sprintf("%dGi", diskGiB)
+	}
+	log.Printf("machine %s: asked for %d cpu, %d MiB, disk from %s, data disk %s, durability %s",
+		name, cpus, memoryMiB, image, data, durability)
 
 	return c.updateStatus(ctx, item, m)
 }
@@ -283,6 +288,7 @@ func (c *controller) delete(ctx context.Context, item *unstructured.Unstructured
 	_ = os.Remove(statusFile(name))
 	_ = os.Remove(diskPath(name))
 	_ = os.Remove(diskPath(name) + ".config.ext4")
+	_ = os.Remove(dataDiskPath(name))
 
 	remaining := []string{}
 	for _, f := range item.GetFinalizers() {
@@ -332,26 +338,26 @@ func (c *controller) adopt() error {
 	return nil
 }
 
-// checkDisk holds spec.disk to what a clone can actually deliver.
-//
-// A machine's disk is a clone of the image, and the image's ext4 is built
-// without resize_inode, so it cannot be grown in place -- not online in the
-// guest, not offline on the Mac. Truncating the file up would produce a disk
-// that looks like the size asked for and holds the size of the image, which is
-// worse than the silent no-op this field used to be. So a size that disagrees
-// with the image is refused, and says how to get the one asked for.
-func checkDisk(image string, gib int64) error {
+// dataDiskPath is where the disk spec.disk asks for lives, beside the root
+// disk: ferry-node looks for it by this name.
+func dataDiskPath(name string) string { return diskPath(name) + ".data.ext4" }
+
+// makeDataDisk makes a blank sparse disk of gib GiB at path, or removes any
+// left there when gib is zero, so a machine reusing a name does not inherit an
+// earlier one's disk -- or its pods' data.
+func makeDataDisk(path string, gib int64) error {
+	_ = os.Remove(path)
 	if gib <= 0 {
-		return nil // unset: whatever the image is
+		return nil
 	}
-	info, err := os.Stat(image)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
-		return fmt.Errorf("reading image %s: %w", image, err)
+		return fmt.Errorf("data disk: %w", err)
 	}
-	const giB = 1024 * 1024 * 1024
-	if have := info.Size() / giB; gib != have {
-		return fmt.Errorf("spec.disk is %dGi but the image it clones is %dGi, and that filesystem cannot be resized in place; build one with `ferry-node build --size-gib %d` and point spec.image at it, or omit spec.disk to take the image's size",
-			gib, have, gib)
+	defer f.Close()
+	if err := f.Truncate(gib * 1024 * 1024 * 1024); err != nil {
+		_ = os.Remove(path)
+		return fmt.Errorf("data disk of %dGi: %w", gib, err)
 	}
 	return nil
 }
@@ -512,7 +518,8 @@ func spec(item *unstructured.Unstructured) (cpus int, memoryMiB int64, diskGiB i
 		if parseErr != nil {
 			return 0, 0, 0, "", fmt.Errorf("spec.disk %q: %w", disk, parseErr)
 		}
-		diskGiB = diskQuantity.Value() / (1024 * 1024 * 1024)
+		// Rounded up: 500Mi asks for a disk, not for none.
+		diskGiB = (diskQuantity.Value() + 1024*1024*1024 - 1) / (1024 * 1024 * 1024)
 	}
 
 	image, _, _ = unstructured.NestedString(item.Object, "spec", "image")
