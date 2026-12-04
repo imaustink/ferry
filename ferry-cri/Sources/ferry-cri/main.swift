@@ -180,7 +180,9 @@ print("    endpoint  unix://\(socketPath)")
 print("    state     \(config.stateDir.path())")
 print("    kernel    \(config.kernelPath)")
 print("    pod size  \(config.defaultCPUs) cpu, \(config.defaultMemoryBytes / 1024 / 1024) MiB")
-if config.hostPaths.kubeletRoot == nil {
+if args.first == "builder" {
+    // One container, no volumes; see Builder.swift.
+} else if config.hostPaths.kubeletRoot == nil {
     print("    host mounts NONE: started without --kubelet-root, so every pod will fail to start")
 } else {
     let offered = config.hostPaths.ownerRoots
@@ -191,7 +193,8 @@ if config.hostPaths.kubeletRoot == nil {
 }
 
 let runtime = try PodRuntime(config: config)
-await runtime.setStreamer(StreamerClient(socketPath: streamerControl))
+// The builder has no pod spec to read; see Builder.swift.
+if args.first != "builder" { await runtime.setStreamer(StreamerClient(socketPath: streamerControl)) }
 do {
     try await runtime.prepare()
 } catch {
@@ -199,6 +202,19 @@ do {
     exit(1)
 }
 print("    network   \(await runtime.subnet), gateway \(await runtime.gateway)")
+
+// The image builder alone, for `ferry image build` with no cluster up. See
+// Builder.swift.
+if args.first == "builder" {
+    await StandaloneBuilder.run(runtime: runtime, stateDir: config.stateDir,
+                                image: option("--builder-image", "moby/buildkit:v0.29.0"),
+                                certs: option("--builder-certs", ""),
+                                addressFile: option("--builder-address-file", ""),
+                                dns: option("--builder-dns", "").split(separator: " ").map(String.init),
+                                kubeletRoot: config.hostPaths.kubeletRoot,
+                                idle: (Int(option("--builder-idle-minutes", "0")) ?? 0) > 0
+                                    ? .seconds(60 * (Int(option("--builder-idle-minutes", "0")) ?? 0)) : nil)
+}
 
 // The darwin side: macOS VM sandboxes on this host (docs/design/macos-cri-sandbox.md).
 // --mac-image is the golden bundle every sandbox is cloned from; without it,

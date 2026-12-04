@@ -9,6 +9,13 @@ From v1.0.0, what may and may not change between releases is in
 
 ### Added
 
+- **Build images with no cluster up.** `ferry image build` used to say "ferry
+  is not up". It now starts the builder VM on its own, without Kubernetes:
+  about a second to start once buildkit is cached. An image built for the
+  cluster loads at the next `ferry up`; `--export` and `--no-load` need no
+  cluster at all. That builder stops itself after 30 idle minutes
+  (`FERRY_BUILDER_IDLE_MINUTES`) and keeps its layer cache on disk, so the
+  next one starts warm; `--stop` ends it now and `--prune` deletes the cache.
 - **Disk size for machines.** `ferry config set machineDiskGi 40` gives each
   machine Karpenter makes a 40 GiB disk for its images, containers and pod
   storage; a hand-written Machine asks with `spec.disk: 40Gi`. The disk is
