@@ -210,7 +210,10 @@ if args.first == "builder" {
                                 image: option("--builder-image", "moby/buildkit:v0.29.0"),
                                 certs: option("--builder-certs", ""),
                                 addressFile: option("--builder-address-file", ""),
-                                dns: option("--builder-dns", "").split(separator: " ").map(String.init))
+                                dns: option("--builder-dns", "").split(separator: " ").map(String.init),
+                                kubeletRoot: config.hostPaths.kubeletRoot,
+                                idle: (Int(option("--builder-idle-minutes", "0")) ?? 0) > 0
+                                    ? .seconds(60 * (Int(option("--builder-idle-minutes", "0")) ?? 0)) : nil)
 }
 
 // The darwin side: macOS VM sandboxes on this host (docs/design/macos-cri-sandbox.md).

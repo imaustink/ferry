@@ -3877,6 +3877,8 @@ EOF
   else
     warn "node $name is not Ready yet; see $FERRY_RUN/logs/k3s-agent.log"
   fi
+  load_queued_images
+  local_builder_stop >/dev/null 2>&1 || true
 
   echo
   bold "joined $server as $name"
@@ -4392,6 +4394,8 @@ EOF
   fi
   # After the certificate, which is what the other Macs' registries check.
   start_registry "$(machines_enabled && echo "$MACHINE_SUBNET")"
+  load_queued_images
+  local_builder_stop >/dev/null 2>&1 || true
 
   echo
   bold "joined as $name"
@@ -5928,8 +5932,15 @@ YAML
 # with state under FERRY_HOME so the buildkit image and the guest agent are
 # fetched once. It stays up between builds, as the pod does; `ferry image
 # build --stop` ends it, and so does a `ferry up` that brings the cluster's
-# own builder into play.
+# own builder into play. Left alone for FERRY_BUILDER_IDLE_MINUTES it stops
+# itself (0 keeps it up).
+#
+# Its cache outlives it: buildkit's state is a disk under
+# $FERRY_HOME/builder/kubelet, sparse, so it costs what the layers do, and a
+# builder started tomorrow begins with today's layers. `ferry image build
+# --prune` deletes it.
 FERRY_BUILDER_SUBNET="${FERRY_BUILDER_SUBNET:-192.168.70.1/24}"
+FERRY_BUILDER_IDLE_MINUTES="${FERRY_BUILDER_IDLE_MINUTES:-30}"
 local_builder_addr_file() { echo "$FERRY_RUN/ferry-builder.addr"; }
 
 local_builder_ip() {
@@ -5966,6 +5977,9 @@ local_builder_up() {
   mem="${FERRY_BUILDER_MEMORY_GIB:-$(ferry_builder_memory_gib)}"
   mkdir -p "$FERRY_RUN/logs" "$FERRY_HOME/builder"
   echo "  starting the builder ($cpus cpu, ${mem} GiB; no cluster)"
+  case "$FERRY_BUILDER_IDLE_MINUTES" in
+    ''|*[!0-9]*) bad "FERRY_BUILDER_IDLE_MINUTES must be a whole number of minutes, 0 for never"; return 1 ;;
+  esac
   rm -f "$(local_builder_addr_file)"
   "$here/bin/ferry-cri" builder \
     --state "$FERRY_HOME/builder" --kernel "$KERNEL" \
@@ -5975,6 +5989,8 @@ local_builder_up() {
     --builder-certs "$(ferry_builder_pki_dir)" \
     --builder-address-file "$(local_builder_addr_file)" \
     --builder-dns "$(host_resolvers)" \
+    --kubelet-root "$FERRY_HOME/builder/kubelet" \
+    --builder-idle-minutes "$FERRY_BUILDER_IDLE_MINUTES" \
     >"$FERRY_RUN/logs/ferry-builder.log" 2>&1 &
   echo $! > "$FERRY_RUN/ferry-builder.pid"
 
@@ -6087,6 +6103,17 @@ cmd_image_build() {
 
   while [ $# -gt 0 ]; do
     case "$1" in
+      --prune)
+        # The standalone builder's cache, which outlives the builder. The
+        # cluster's pod keeps its cache in the pod, so stopping it is its prune.
+        local_builder_stop >/dev/null 2>&1
+        if [ -d "$FERRY_HOME/builder/kubelet" ]; then
+          rm -rf "$FERRY_HOME/builder/kubelet"
+          ok "build cache deleted"
+        else
+          ok "no build cache to delete"
+        fi
+        return 0 ;;
       --stop)
         local_builder_stop && ok "builder stopped (no cluster)"
         [ -S "$FERRY_EXEC_SOCK" ] || return 0
@@ -6129,7 +6156,7 @@ cmd_image_build() {
         echo "                         [--os linux|darwin] [--platform <os/arch>[,...]]"
         echo "                         [--no-cache] [--quiet] [--export <path>] [--no-load]"
         echo "                         [<context>]"
-        echo "       ferry image build --stop"
+        echo "       ferry image build --stop | --prune"
         echo
         echo "  --os darwin    package a macOS image (FROM macos + COPY; RUN runs in a macOS"
         echo "                 VM cloned from the cached golden image, if the Dockerfile has one)."
@@ -6149,7 +6176,9 @@ cmd_image_build() {
         echo "                 with --export, for a build whose result is not meant to run here"
         echo
         echo "  No cluster needs to be up. Without one the builder runs on its own, and"
-        echo "  the image loads into the cluster at the next 'ferry up'."
+        echo "  the image loads into the cluster at the next 'ferry up'. That builder"
+        echo "  stops after FERRY_BUILDER_IDLE_MINUTES (30) idle and keeps its cache;"
+        echo "  --stop ends it now, --prune also deletes the cache."
         return 0 ;;
       -*) bad "unknown flag $1"; return 2 ;;
       *)  context="$1"; shift ;;

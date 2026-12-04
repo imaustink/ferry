@@ -788,7 +788,11 @@ printf '\033[1m%s\033[0m\n' "ferry image build --platform builds a multi-platfor
 # cluster up. The build itself is buildkit's.
 contains "the help offers --platform" "$build_help" "--platform"
 plat_ctx="$sandbox/plat-ctx"; mkdir -p "$plat_ctx"; printf 'FROM alpine\n' > "$plat_ctx/Dockerfile"
-plat() { plat_out="$(FERRY_EXEC_SOCK="$sandbox/no-such.sock" "$repo/ferry" image build "$@" "$plat_ctx" 2>&1)"; plat_rc=$?; }
+# With no cluster up, a build that passes these checks would start a builder
+# VM. Hiding buildctl stops it at the step just before, the same on a Mac that
+# has buildctl as on CI, which does not.
+plat_path="$(printf '%s' "$PATH" | tr ':' '\n' | while read -r d; do [ -x "$d/buildctl" ] || printf '%s:' "$d"; done)"
+plat() { plat_out="$(PATH="${plat_path%:}" FERRY_EXEC_SOCK="$sandbox/no-such.sock" "$repo/ferry" image build "$@" "$plat_ctx" 2>&1)"; plat_rc=$?; }
 plat --platform linux/amd64
 is "a build with nothing for linux/arm64 is refused when it would be loaded" "$plat_rc" 2
 contains "  and it says how to build for elsewhere only" "$plat_out" "--no-load --export"
@@ -810,7 +814,7 @@ is "darwin/arm64 is a darwin build" "$plat_rc" 2
 contains "  so it contradicts --os linux" "$plat_out" "is a darwin build, but --os says linux"
 plat --platform linux/amd64,linux/arm64
 is "a list with linux/arm64 is accepted" "$plat_rc" 1
-contains "  and stops only because ferry is not up" "$plat_out" "ferry is not up"
+contains "  and stops only because buildctl is hidden" "$plat_out" "buildctl is not installed"
 plat --platform linux/amd64 --no-load
 is "an amd64-only build is accepted with --no-load" "$plat_rc" 1
 plat --platform linux/amd64 --platform=linux/arm64/v8

@@ -459,6 +459,8 @@ own.
 | `FERRY_BUILDER_POD` | `ferry-builder` | the builder pod's name |
 | `FERRY_BUILDER_NS` | `kube-system` | the namespace it runs in |
 | `FERRY_BUILDKIT_IMAGE` | `moby/buildkit:v0.29.0` | the buildkit image it runs |
+| `FERRY_BUILDER_SUBNET` | `192.168.70.1/24` | the network the builder runs on when no cluster is up, so it never holds the cluster's |
+| `FERRY_BUILDER_IDLE_MINUTES` | `30` | how long the builder that runs with no cluster up may sit idle before it stops itself; `0` keeps it up until `ferry image build --stop`. Its cache survives either way; `--prune` deletes it |
 | `FERRY_BUILDER_CN` | `ferry-builder` | the name in the builder's TLS certificate, which `buildctl --tlsservername` verifies against |
 | `FERRY_NODE_USB` | set by ferry | `1` boots machines with a USB controller and attaches the disk images listed in `<machines-dir>/<name>.usb`, which `ferry-machined` writes for `ferry-local-block` claims. ferry sets it when the kernel carries usb-storage (every kernel `ferry kernel` builds now does); see `experiments/33-cluster-images-and-volumes` |
 | `FERRY_BLOCK_CLASS` | `ferry-local-block` | the StorageClass whose ReadWriteOnce claims are disks on machines too, attached over USB after boot so `chown` works, rather than directories in the virtiofs share. Offered only when the kernel carries usb-storage, and needs a node image with its `ferry.dev/block` driver (`ferry node-image`). Synced small writes are about a third as fast as the share's |
