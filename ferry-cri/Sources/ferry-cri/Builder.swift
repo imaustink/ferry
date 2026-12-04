@@ -16,6 +16,8 @@
 //                     --pod-cpus N --pod-memory-mib M
 //                     --builder-image <ref> --builder-certs <dir>
 //                     --builder-address-file <path> --builder-dns "<ip> <ip>"
+//                     [--kubelet-root <dir>]          keep buildkit's cache there
+//                     [--builder-idle-minutes N]      stop after N idle minutes
 
 import Foundation
 
@@ -60,7 +62,9 @@ enum StandaloneBuilder {
         var cfg = Runtime_V1_PodSandboxConfig()
         cfg.metadata.name = "ferry-builder"
         cfg.metadata.namespace = "ferry"
-        cfg.metadata.uid = UUID().uuidString.lowercased()
+        // Fixed, because the cache lives in this pod's directory under the
+        // kubelet root, and the next builder has to find it there.
+        cfg.metadata.uid = uid
         cfg.hostname = "ferry-builder"
         cfg.logDirectory = logDirectory
         cfg.labels = ["app.kubernetes.io/name": "ferry-builder"]
@@ -68,7 +72,19 @@ enum StandaloneBuilder {
         return cfg
     }
 
-    static func containerConfig(image: String, env: [Runtime_V1_KeyValue]) -> Runtime_V1_ContainerConfig {
+    static let uid = "ferry-builder"
+
+    /// Where buildkit's cache lives on the Mac: shaped like an emptyDir, so
+    /// ferry-cri backs it with a sparse ext4 disk of its own (BlockVolume)
+    /// rather than a virtiofs share, which overlayfs cannot sit on. Unlike a
+    /// pod's emptyDir nothing tears it down, so the next builder starts with
+    /// the last one's layers. `ferry image build --prune` deletes it.
+    static func cacheDirectory(kubeletRoot: String) -> String {
+        "\(kubeletRoot)/pods/\(uid)/volumes/kubernetes.io~empty-dir/buildkit"
+    }
+
+    static func containerConfig(image: String, env: [Runtime_V1_KeyValue],
+                                cache: String?) -> Runtime_V1_ContainerConfig {
         var cfg = Runtime_V1_ContainerConfig()
         cfg.metadata.name = "buildkitd"
         cfg.image.image = image
@@ -80,12 +96,19 @@ enum StandaloneBuilder {
         // namespaces and mounts overlayfs. The VM is its own, so the kernel it
         // has the run of is one nothing else shares.
         cfg.linux.securityContext.privileged = true
+        if let cache {
+            var mount = Runtime_V1_Mount()
+            mount.hostPath = cache
+            mount.containerPath = "/var/lib/buildkit"
+            cfg.mounts = [mount]
+        }
         return cfg
     }
 
     /// Starts the builder and serves until a signal stops it. Never returns.
     static func run(runtime: PodRuntime, stateDir: URL, image: String, certs: String,
-                    addressFile: String, dns: [String]) async -> Never {
+                    addressFile: String, dns: [String], kubeletRoot: String?,
+                    idle: Duration?) async -> Never {
         let signals = onShutdownSignal {
             shutdownRequested.store(true, ordering: .sequentiallyConsistent)
             Task.detached {
@@ -98,6 +121,7 @@ enum StandaloneBuilder {
         }
         _ = signals
 
+        var buildkitd = ""
         do {
             guard !certs.isEmpty else { throw RuntimeFailure.invalid("--builder-certs is required") }
             let env = try certificates(in: certs)
@@ -111,10 +135,18 @@ enum StandaloneBuilder {
             try? FileManager.default.removeItem(at: logs)
             try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
 
+            var cache: String?
+            if let kubeletRoot {
+                let dir = cacheDirectory(kubeletRoot: kubeletRoot)
+                try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+                cache = dir
+            }
+
             let sandbox = try await runtime.runPodSandbox(config: sandboxConfig(logDirectory: logs.path(), dns: dns))
             let container = try await runtime.createContainer(
-                sandboxID: sandbox, config: containerConfig(image: image, env: env))
+                sandboxID: sandbox, config: containerConfig(image: image, env: env, cache: cache))
             try await runtime.startContainer(container)
+            buildkitd = container
             guard let address = await runtime.sandboxAddress(sandbox) else {
                 throw RuntimeFailure.invalid("the builder has no address")
             }
@@ -132,6 +164,44 @@ enum StandaloneBuilder {
             exit(1)
         }
 
-        while true { try? await Task.sleep(for: .seconds(3600)) }
+        guard let idle else {
+            while true { try? await Task.sleep(for: .seconds(3600)) }
+        }
+        await stopWhenIdle(runtime: runtime, container: buildkitd, after: idle)
+        announce("==> idle for \(idle), stopping the builder")
+        await runtime.shutdown()
+        if !addressFile.isEmpty { try? FileManager.default.removeItem(atPath: addressFile) }
+        exit(0)
+    }
+
+    /// CPU buildkitd may spend in a window and still count as idle. Measured
+    /// at rest it spends almost none; a build, or a client sending context,
+    /// spends far more than this within seconds.
+    static let idleCPU: UInt64 = 200_000  // microseconds
+
+    /// Returns once buildkitd has spent less than idleCPU in each of the
+    /// windows that make up `after`. Also returns if buildkitd has gone, since
+    /// a builder that is not running is not worth keeping a VM for.
+    static func stopWhenIdle(runtime: PodRuntime, container: String, after: Duration) async {
+        let window = min(after, .seconds(30))
+        let needed = max(1, Int((after / window).rounded(.up)))
+        var quiet = 0
+        // Read once before the first window, so the first one counts.
+        var last = await runtime.containerStatistics(ids: [container]).first?.stats.cpu?.usageUsec
+        while quiet < needed {
+            try? await Task.sleep(for: window)
+            guard let stats = await runtime.containerStatistics(ids: [container]).first?.stats,
+                  let used = stats.cpu?.usageUsec else { return }
+            if let last, used &- last < idleCPU { quiet += 1 } else { quiet = 0 }
+            last = used
+        }
+    }
+}
+
+extension Duration {
+    static func / (lhs: Duration, rhs: Duration) -> Double {
+        let l = Double(lhs.components.seconds) + Double(lhs.components.attoseconds) / 1e18
+        let r = Double(rhs.components.seconds) + Double(rhs.components.attoseconds) / 1e18
+        return l / r
     }
 }

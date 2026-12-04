@@ -13,7 +13,9 @@ From v1.0.0, what may and may not change between releases is in
   is not up". It now starts the builder VM on its own, without Kubernetes:
   about a second to start once buildkit is cached. An image built for the
   cluster loads at the next `ferry up`; `--export` and `--no-load` need no
-  cluster at all. `ferry image build --stop` ends that builder too.
+  cluster at all. That builder stops itself after 30 idle minutes
+  (`FERRY_BUILDER_IDLE_MINUTES`) and keeps its layer cache on disk, so the
+  next one starts warm; `--stop` ends it now and `--prune` deletes the cache.
 - **`ferry image ls`, `ferry image rm` and `ferry image prune`.** Nothing used
   to show what the image store held or take anything out of it, and the
   kubelet collects images only at 85% disk. One cluster held 85 images behind 3
