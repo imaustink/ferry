@@ -191,6 +191,12 @@ keep. Docker Desktop's VM occupies 1,741 MiB before it has built anything.
 `ferry image build --stop` ends it. Measured in
 [experiment 25](experiments/25-build-without-docker/FINDINGS.md).
 
+No cluster has to be up. With nothing running, `ferry image build` starts the
+same builder VM by itself, with no API server, kubelet or etcd behind it, and
+an image built for the cluster waits until the next `ferry up` loads it.
+`--export` and `--no-load` work the same either way, so a Mac that only builds
+images never needs a cluster at all.
+
 For an image that also has to run somewhere other than Apple silicon, name the
 platforms the way `docker buildx` does:
 
