@@ -88,6 +88,14 @@ func main() {
 	// are not made from memory the Mac's pod VMs hold. See host in shapes.go.
 	provider.kube = mgr.GetClient()
 	provider.hostNode = os.Getenv("FERRY_HOST_NODE")
+	if info, err := os.Stat(os.Getenv("FERRY_NODE_DISK")); err == nil {
+		provider.imageBytes = info.Size()
+	}
+	if d := provider.diskBytes(); d > 0 {
+		log.Printf("    disk     %d GiB per machine", d/gibibyte)
+	} else {
+		log.Printf("    disk     the node image's size, not known here; no ephemeral storage advertised")
+	}
 	if provider.hostNode == "" {
 		log.Printf("    host     FERRY_HOST_NODE unset; machines are bounded by the budget alone")
 	}

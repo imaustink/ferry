@@ -67,6 +67,10 @@ type Provider struct {
 	// only the machine limit; see host in shapes.go.
 	kube     client.Reader
 	hostNode string
+	// The size of the node image machines are cloned from, which is their
+	// disk's when the NodeClass does not say. Zero when it is not known, and
+	// then no ephemeral storage is advertised rather than a guessed amount.
+	imageBytes int64
 }
 
 func NewProvider(d dynamic.Interface, n *FerryNodeClass) *Provider {
@@ -108,7 +112,7 @@ func (p *Provider) GetInstanceTypes(ctx context.Context, _ *karpv1.NodePool) ([]
 		available := b.fits(committed, s) && h.fits(s)
 		out = append(out, &cloudprovider.InstanceType{
 			Name:         s.name(),
-			Capacity:     s.capacity(p.nodeClass.maxPods()),
+			Capacity:     p.capacity(s),
 			Requirements: requirementsFor(s),
 			Offerings: cloudprovider.Offerings{{
 				Requirements: scheduling.NewRequirements(
@@ -123,10 +127,45 @@ func (p *Provider) GetInstanceTypes(ctx context.Context, _ *karpv1.NodePool) ([]
 				Price:     s.cost(),
 				Available: available,
 			}},
-			Overhead: &cloudprovider.InstanceTypeOverhead{KubeReserved: kubeReserved(s)},
+			Overhead: &cloudprovider.InstanceTypeOverhead{
+				KubeReserved:      kubeReserved(s),
+				EvictionThreshold: p.evictionThreshold(),
+			},
 		})
 	}
 	return out, nil
+}
+
+// diskBytes is the ephemeral storage every machine is made with: its data
+// disk's size, or the root disk's -- the image's -- when it has none. Zero
+// when neither is known.
+func (p *Provider) diskBytes() int64 {
+	if gi := p.nodeClass.Spec.DiskGi; gi > 0 {
+		return gi * gibibyte
+	}
+	return p.imageBytes
+}
+
+// capacity is a shape's, plus the ephemeral storage its disk gives it. Without
+// that a pod that requests ephemeral-storage fits no shape, and Karpenter
+// provisions nothing for it.
+func (p *Provider) capacity(s shape) corev1.ResourceList {
+	r := s.capacity(p.nodeClass.maxPods())
+	if d := p.diskBytes(); d > 0 {
+		r[corev1.ResourceEphemeralStorage] = *resource.NewQuantity(d, resource.BinarySI)
+	}
+	return r
+}
+
+// evictionThreshold is the kubelet's nodefs.available on a machine (init.sh in
+// the node image), which a pod's ephemeral-storage request cannot use.
+func (p *Provider) evictionThreshold() corev1.ResourceList {
+	if p.diskBytes() == 0 {
+		return nil
+	}
+	return corev1.ResourceList{
+		corev1.ResourceEphemeralStorage: *resource.NewQuantity(500*mebibyte, resource.BinarySI),
+	}
 }
 
 // kubeReserved is what the guest keeps for itself: its own kernel, containerd
@@ -356,6 +395,9 @@ func (p *Provider) Create(ctx context.Context, claim *karpv1.NodeClaim) (*karpv1
 	if d := p.nodeClass.Spec.Durability; d != "" {
 		_ = unstructured.SetNestedField(machine.Object, d, "spec", "durability")
 	}
+	if gi := p.nodeClass.Spec.DiskGi; gi > 0 {
+		_ = unstructured.SetNestedField(machine.Object, fmt.Sprintf("%dGi", gi), "spec", "disk")
+	}
 
 	if _, err := p.dynamic.Resource(machineGVR).Create(ctx, machine, metav1.CreateOptions{}); err != nil {
 		return nil, fmt.Errorf("creating machine %s: %w", claim.Name, err)
@@ -363,8 +405,8 @@ func (p *Provider) Create(ctx context.Context, claim *karpv1.NodeClaim) (*karpv1
 
 	out := claim.DeepCopy()
 	out.Status.ProviderID = providerIDFor(claim.Name)
-	out.Status.Capacity = s.capacity(p.nodeClass.maxPods())
-	out.Status.Allocatable = s.capacity(p.nodeClass.maxPods())
+	out.Status.Capacity = p.capacity(s)
+	out.Status.Allocatable = p.capacity(s)
 	if out.Labels == nil {
 		out.Labels = map[string]string{}
 	}
@@ -438,17 +480,17 @@ func (p *Provider) claimFor(m *unstructured.Unstructured) *karpv1.NodeClaim {
 	claim.Labels[corev1.LabelOSStable] = string(corev1.Linux)
 	claim.Labels[karpv1.CapacityTypeLabelKey] = karpv1.CapacityTypeOnDemand
 	claim.Status.ProviderID = providerIDFor(m.GetName())
-	claim.Status.Capacity = s.capacity(p.nodeClass.maxPods())
-	claim.Status.Allocatable = s.capacity(p.nodeClass.maxPods())
+	claim.Status.Capacity = p.capacity(s)
+	claim.Status.Allocatable = p.capacity(s)
 	return claim
 }
 
 // IsDrifted says whether a machine no longer matches what the NodeClass asks
-// for. The image and the durability are checked: cpus and memory cannot be
-// changed on a running VM (experiment 14), so a machine of the wrong size is
-// replaced by Karpenter's own consolidation rather than by drift. A disk's
-// barrier is fixed when the VM boots too, so a durability change is met the
-// same way an image change is -- by replacing the machine.
+// for. The image, the durability and the disk size are checked: cpus and
+// memory cannot be changed on a running VM (experiment 14), so a machine of the
+// wrong size is replaced by Karpenter's own consolidation rather than by drift.
+// A disk's barrier and its size are fixed when the VM boots too, so a change
+// to either is met the same way an image change is -- by replacing the machine.
 func (p *Provider) IsDrifted(ctx context.Context, claim *karpv1.NodeClaim) (cloudprovider.DriftReason, error) {
 	name, ok := nameFromProviderID(claim.Status.ProviderID)
 	if !ok {
@@ -469,6 +511,13 @@ func (p *Provider) IsDrifted(ctx context.Context, claim *karpv1.NodeClaim) (clou
 	if want := p.nodeClass.Spec.Durability; want != "" {
 		if got, _, _ := unstructured.NestedString(m.Object, "spec", "durability"); got != want {
 			return cloudprovider.DriftReason("NodeClassDurabilityChanged"), nil
+		}
+	}
+	if gi := p.nodeClass.Spec.DiskGi; gi > 0 {
+		// Compared as quantities: "32Gi" and "32768Mi" are the same disk.
+		got, _, _ := unstructured.NestedString(m.Object, "spec", "disk")
+		if q, err := resource.ParseQuantity(got); err != nil || q.Value() != gi*gibibyte {
+			return cloudprovider.DriftReason("NodeClassDiskChanged"), nil
 		}
 	}
 	return "", nil

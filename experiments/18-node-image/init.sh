@@ -35,8 +35,9 @@ mount -t cgroup2 cgroup2 /sys/fs/cgroup 2>/dev/null
 log "proc writable: $([ -w /proc/sys/vm/overcommit_memory ] && echo yes || echo no)"
 
 # The size of the image this was cloned from, and there is no growing it: the
-# ext4 is built without resize_inode. Worth logging, because it is the one
-# number a Machine's spec.disk cannot change.
+# ext4 is built with sparse_super2 and without resize_inode, which the kernel
+# will not resize online. A Machine's spec.disk is a second disk instead; see
+# ferry.data below.
 log "root filesystem $(df -h / | tail -1 | tr -s ' ' | cut -d' ' -f2)"
 
 param() { # key
@@ -144,6 +145,33 @@ if [ -n "$REGISTRY_PORT" ] && [ -n "$GATEWAY" ]; then
   capabilities = ["pull", "resolve"]
 EOF
   log "registry mirror http://$GATEWAY:$REGISTRY_PORT"
+fi
+
+# The disk a Machine's spec.disk asked for, when it did: a sparse file on the
+# Mac, blank until this formats it at first boot. Images, containers and the
+# kubelet's pod directories (emptyDir, logs' sources) all live on it, so it is
+# the ephemeral storage this node reports -- the kubelet sizes nodefs from the
+# filesystem under /var/lib/kubelet, and imagefs from containerd's. Mounted
+# before either starts, so neither writes a byte to the root disk first.
+DATA=$(param ferry.data)
+if [ -n "$DATA" ]; then
+  if ! blkid "/dev/$DATA" >/dev/null 2>&1; then
+    # Lazy: the inode tables and journal are zeroed in the background by the
+    # kernel rather than written now, which on a sparse file would also cost
+    # the Mac the whole disk's worth of zeroes.
+    mkfs.ext4 -q -L ferry-data -E lazy_itable_init=1,lazy_journal_init=1 "/dev/$DATA" \
+      || log "could not format /dev/$DATA"
+  fi
+  mkdir -p /var/lib/ferry-data
+  if mount -t ext4 "/dev/$DATA" /var/lib/ferry-data; then
+    for d in containerd kubelet; do
+      mkdir -p "/var/lib/ferry-data/$d" "/var/lib/$d"
+      mount --bind "/var/lib/ferry-data/$d" "/var/lib/$d"
+    done
+    log "data disk $(df -h /var/lib/ferry-data | tail -1 | tr -s ' ' | cut -d' ' -f2) on /dev/$DATA for containerd and the kubelet"
+  else
+    log "data disk /dev/$DATA did not mount; images and pods are on the root disk"
+  fi
 fi
 
 log "binaries: $(ls -l /usr/local/bin/containerd 2>&1 | awk '{print $1, $5}') kubelet $(ls -l /usr/local/bin/kubelet 2>&1 | awk '{print $5}')"

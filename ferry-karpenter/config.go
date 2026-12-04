@@ -23,6 +23,7 @@ type config struct {
 	durability string
 	bounds     bounds
 	maxPods    int64
+	diskGi     int64
 }
 
 func configFromEnv() config {
@@ -38,6 +39,9 @@ func configFromEnv() config {
 		// a wrong value would otherwise be discovered too late.
 		durability: os.Getenv("FERRY_MACHINE_DURABILITY"),
 		maxPods:    envInt("FERRY_MACHINE_MAX_PODS", 110),
+		// machineDiskGi in ferry's config file. Zero leaves each machine the
+		// node image's size.
+		diskGi: envInt("FERRY_MACHINE_DISK_GI", 0),
 		bounds: bounds{
 			minCPUs:     envInt("FERRY_MACHINE_MIN_CPUS", 2),
 			maxCPUs:     envInt("FERRY_MACHINE_MAX_CPUS", 8),
@@ -61,6 +65,7 @@ func (c config) nodeClass() *FerryNodeClass {
 	n.Spec.MemoryGi = Range{Min: c.bounds.minMemoryGi, Max: c.bounds.maxMemoryGi}
 	n.Spec.Limits = Limits{CPUs: c.bounds.limitCPUs, MemoryGi: c.bounds.limitMemoryGi}
 	n.Spec.MaxPods = c.maxPods
+	n.Spec.DiskGi = c.diskGi
 	return n
 }
 
