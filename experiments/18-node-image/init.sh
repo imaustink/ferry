@@ -414,6 +414,27 @@ else
   log "pod network: eth1 absent; mode 1 pods are unreachable from here"
 fi
 
+# Masquerade only what leaves the cluster. The bridge plugin's own ipMasq
+# exempts just the bridge's subnet -- this node's /24 -- so a pod talking to a
+# pod on another node arrived from this node's address instead of its own.
+# Kubernetes promises pods reach each other without NAT, and anything that
+# checks a peer's address (NetworkPolicy ipBlocks, a server allowing one pod's
+# IP) broke as soon as the two pods were on different nodes. Without the
+# cluster CIDR, which only a ferry-node older than the parameter leaves out,
+# keep the plugin's rule: some NAT beats no internet.
+ip_masq=true
+if [ -n "$POD_CIDR" ] && [ -n "$CLUSTER_CIDR" ]; then
+  ip_masq=false
+  iptables -t nat -N FERRY-POD-MASQ 2>/dev/null
+  iptables -t nat -F FERRY-POD-MASQ
+  iptables -t nat -A FERRY-POD-MASQ -d "$CLUSTER_CIDR" -j RETURN
+  iptables -t nat -A FERRY-POD-MASQ -d 224.0.0.0/4 -j RETURN
+  iptables -t nat -A FERRY-POD-MASQ -j MASQUERADE
+  iptables -t nat -C POSTROUTING -s "$POD_CIDR" -j FERRY-POD-MASQ 2>/dev/null ||
+    iptables -t nat -A POSTROUTING -s "$POD_CIDR" -j FERRY-POD-MASQ
+  log "pod masquerade: $POD_CIDR, except to $CLUSTER_CIDR"
+fi
+
 mkdir -p /etc/cni/net.d
 cat > /etc/cni/net.d/10-ferry-node.conflist <<CNI
 {
@@ -424,7 +445,7 @@ cat > /etc/cni/net.d/10-ferry-node.conflist <<CNI
       "type": "bridge",
       "bridge": "cni0",
       "isGateway": true,
-      "ipMasq": true,
+      "ipMasq": $ip_masq,
       "ipam": {
         "type": "host-local",
         "ranges": [[{"subnet": "$POD_CIDR"}]],
