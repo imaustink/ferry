@@ -23,10 +23,15 @@ From v1.0.0, what may and may not change between releases is in
   written there the first time this ferry runs: machines off (on, if it had
   turned them on) and `none`. `ferry config` shows them, and
   `ferry machines enable` with `ferry config set defaultRuntime ferry-shared`
-  moves it to the new default. After `ferry down --purge`, the next `ferry up`
-  is a new cluster and follows its config file.
-- `FERRY_DEFAULT_RUNTIME` now falls back to `ferry-shared` rather than `none`
-  when neither it nor the config file says.
+  moves it to the new default. A `defaultRuntime` that is not a runtime counts
+  as missing, since it meant `none` before. `ferry down --purge` takes back
+  what ferry wrote for the old cluster, so the next `ferry up` is a new
+  cluster; what you wrote in the file yourself stays.
+- **Breaks a COMPATIBILITY.md promise:** `FERRY_DEFAULT_RUNTIME`'s documented
+  default changes from `none` to `ferry-shared` when neither it nor the config
+  file says. docs/COMPATIBILITY.md promises a documented variable keeps its
+  default until a major release; an existing cluster is unaffected, because
+  its old `none` is written into its config file the first time this ferry runs.
 
 ### Security
 

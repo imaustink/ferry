@@ -307,8 +307,11 @@ off and `none` unless it had turned machines on. ferry writes that into its
 config file the first time a newer ferry runs, so `ferry config` shows it.
 `ferry config set defaultRuntime ferry-shared` and `ferry machines enable` move
 it across. A cluster counts as existing while it has etcd data, so after
-`ferry down --purge` the next `ferry up` is a new cluster with the new
-defaults, unless its config file says otherwise.
+`ferry down --purge`, which takes back what ferry wrote for the old cluster,
+the next `ferry up` is a new cluster with the new defaults, unless you set
+them yourself in its config file. A new cluster's defaults are not written
+into its file: a checkout that runs `ferry up` before `ferry node-image` gets
+machines once the node image is built.
 
 `ferry init --purpose ci --yes` answers from flags alone, for a script.
 

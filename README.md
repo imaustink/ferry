@@ -23,6 +23,11 @@ On the same Mac, against kind and minikube on the same Kubernetes
 | memory you size before the first pod | **none** | Docker's VM | Docker's VM |
 | etcd writes survive power loss | **yes** | no | no |
 
+These ferry figures were measured with machines off, pods as VMs of their own.
+A new cluster now runs machines by default, which adds ferry-machined,
+ferry-node and Karpenter: the `mode 2` column [below](#how-it-compares) is
+closer to that, and these will be re-measured.
+
 Speed is half the point. The other half is a cluster you can keep: writes are
 durable by default, the control plane upgrades in place without dropping a
 request, NetworkPolicy is enforced, and more than one Mac can join one cluster.
