@@ -220,6 +220,17 @@ contains "the machine mounts the share before its kubelet starts" \
   "$(sed -n '/ferry.volumes/,/kubelet/p' "$repo/experiments/18-node-image/init.sh")" "mount -t virtiofs ferry-volumes"
 echo
 
+printf '\033[1m%s\033[0m\n' "pods reach pods on other nodes from their own address"
+# The bridge plugin's ipMasq exempts only the bridge's /24, so a shared node
+# rewrote the source of every connection to a pod on another node to its own
+# address, and a server checking which pod called it saw the node instead.
+masq="$(sed -n '/^ip_masq=true/,/^CNI$/p' "$repo/experiments/18-node-image/init.sh")"
+contains "a shared node's masquerade skips the cluster CIDR" "$masq" '-d "$CLUSTER_CIDR" -j RETURN'
+contains "  and is limited to its own pods" "$masq" '-s "$POD_CIDR" -j FERRY-POD-MASQ'
+contains "  and the bridge plugin's own rule is off when it is there" "$masq" '"ipMasq": $ip_masq,'
+lacks "  with no hardcoded ipMasq left behind" "$masq" '"ipMasq": true'
+echo
+
 printf '\033[1m%s\033[0m\n' "no environment prefix is cut off by a comment"
 # `FOO=x \` followed by a comment line joins into `FOO=x # ...`: an ordinary
 # shell assignment, and the command below runs without it. Nothing fails. It
