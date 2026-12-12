@@ -27,6 +27,12 @@ From v1.0.0, what may and may not change between releases is in
 
 ### Fixed
 
+- **Pods on shared nodes reach pods on other nodes from their own address.**
+  A machine's bridge masqueraded everything outside its own `/24`, so a
+  connection to a pod on another node arrived from the node's address.
+  NetworkPolicy `ipBlock`s and any server that checks which pod is calling saw
+  the wrong peer once the two pods were on different nodes. Traffic leaving the
+  cluster is still masqueraded. Machines pick this up from a rebuilt node image.
 - **A Homebrew install is the default cluster.** Homebrew's prefix is itself a
   git repository, and ferry took its install directory for a worktree. That made
   every Homebrew install a profile named `libexec`, with its own ports, state
