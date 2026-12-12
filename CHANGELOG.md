@@ -17,7 +17,10 @@ From v1.0.0, what may and may not change between releases is in
   gives a pod a VM of its own, and the image builder and the registry addon
   still ask for one. The first pod waits while its machine is made. Before, a
   cluster with no config had machines off and `defaultRuntime: none`, and
-  `dev` and `node` chose `ferry-vm`.
+  `dev` and `node` chose `ferry-vm`. If machines, or Karpenter, fail to start,
+  `ferry up` says so and takes the Mac's taint off for that run, so those pods
+  run on the Mac rather than staying Pending; the config file is not changed,
+  and the next `ferry up` tries machines again.
 - **An existing cluster keeps what it had.** A cluster that has etcd data, and
   no `machines` or `defaultRuntime` in its config file, gets the old values
   written there the first time this ferry runs: machines off (on, if it had

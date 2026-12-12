@@ -644,10 +644,11 @@ stub="$sandbox/stub"; mkdir -p "$stub"
 kube_calls="$stub/calls"; kube_applied="$stub/applied"
 FERRY_CONFIG="$stub/config.yaml"; MACHINES_MARKER="$stub/machines-enabled"
 DURABILITY_MARKER="$stub/durability"
+FERRY_RUN="$stub/run"; MACHINES_NOT_UP_MARKER="$FERRY_RUN/machines-not-up"
 eval "$(grep '^FERRY_CONFIG_API=' "$repo/ferry")"
 for fn in ferry_config_get ferry_config_set durability_normalize ferry_durability machines_enabled \
           ferry_default_runtime ferry_default_runtime_effective ferry_apply_default_runtime \
-          ferry_config_publish install_runtime_classes; do
+          ferry_config_publish install_runtime_classes machines_not_up start_provisioner; do
   eval "$(sed -n "/^$fn()/,/^}/p" "$repo/ferry")"
 done
 warn() { echo "WARN $*"; }
@@ -694,6 +695,27 @@ contains "  and the machines" "$calls" "$machine_untaint"
 contains "  and the NodePool" "$calls" "$pool_clear"
 lacks "  and warns about nothing" "$out" "WARN"
 
+# Machines on but not up this run: the Mac must not stay tainted, or every pod
+# that names no RuntimeClass stays Pending with nothing to run it.
+with_default ferry-shared true >/dev/null; : > "$kube_calls"; : > "$kube_applied"
+out="$(machines_not_up)"; calls="$(cat "$kube_calls")"
+contains "machines that did not start take the Macs' taint off" "$calls" "$mac_untaint"
+lacks "  and do not taint them" "$calls" "$mac_taint"
+contains "  publish none, so ferry-machined does not taint them again" "$(cat "$kube_applied")" 'defaultRuntime: "none"'
+contains "  and say pods run on the Mac until machines are up" "$out" "WARN machines are not up"
+lacks "  not that machines are off" "$out" "ferry machines enable"
+is "  ferry-shared counts as none for this run" "$(ferry_default_runtime_effective)" none
+is "  and nothing is written to the config file" "$(ferry_config_get defaultRuntime) $(ferry_config_get machines)" "ferry-shared true"
+rm -f "$MACHINES_NOT_UP_MARKER"; is "  and it is ferry-shared again once that clears" "$(ferry_default_runtime_effective)" ferry-shared
+
+# No provisioner means no machine is ever made for those pods either.
+here="$stub"; with_default ferry-shared true >/dev/null; : > "$kube_calls"
+out="$(start_provisioner)"; calls="$(cat "$kube_calls")"
+contains "no ferry-karpenter: the Macs' taint comes off" "$calls" "$mac_untaint"
+lacks "  and stays off" "$calls" "$mac_taint"
+is "  and ferry-shared counts as none" "$(ferry_default_runtime_effective)" none
+rm -f "$MACHINES_NOT_UP_MARKER"; unset here
+
 stub_nodepool=0; with_default ferry-vm true >/dev/null
 lacks "no NodePool (machines never enabled): nothing is patched" "$(cat "$kube_calls")" "patch nodepool"
 stub_nodepool=1
@@ -737,7 +759,7 @@ contains "  alongside ferry-shared" "$rc" "name: ferry-shared"
 pod_overhead_mib=226; : > "$kube_applied"; install_runtime_classes
 contains "a checkout on an older kernel charges what its pod VMs cost" "$(cat "$kube_applied")" "podFixed: {memory: 226Mi}"
 unset -f kube warn
-unset FERRY_CONFIG MACHINES_MARKER DURABILITY_MARKER here pod_overhead_mib
+unset FERRY_CONFIG MACHINES_MARKER DURABILITY_MARKER here pod_overhead_mib FERRY_RUN MACHINES_NOT_UP_MARKER
 echo
 
 # --- small helpers -----------------------------------------------------------

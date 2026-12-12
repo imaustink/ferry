@@ -106,7 +106,7 @@ name a RuntimeClass. Where those pods go is the cluster's `defaultRuntime`:
 
 | `defaultRuntime` | a pod that names no RuntimeClass |
 |---|---|
-| `ferry-shared`, the default | runs on a machine while machines are on, otherwise on the Mac |
+| `ferry-shared`, the default | runs on a machine while machines are on and up, otherwise on the Mac. If machines or their provisioner fail to start, `ferry up` says so and pods stay on the Mac until the next `ferry up` brings them up |
 | `ferry-vm` | runs on the Mac |
 | `none` | goes wherever it fits. With machines on, that can split one Deployment across the Mac and a machine |
 

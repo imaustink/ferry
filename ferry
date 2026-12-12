@@ -558,10 +558,28 @@ ferry_merge_kubeconfig() {
   case "$v" in 0|false|no) echo 0 ;; *) echo 1 ;; esac
 }
 # What can actually be honoured. A ferry-shared default with no machines would
-# taint every node that can run a pod, so it is none until machines run.
+# taint every node that can run a pod, so it is none until machines run -- and
+# also while machines are on but did not come up this run (machines_not_up).
 ferry_default_runtime_effective() {
   local want; want="$(ferry_default_runtime)"
-  if [ "$want" = ferry-shared ] && ! machines_enabled; then echo none; else echo "$want"; fi
+  if [ "$want" = ferry-shared ] && { ! machines_enabled || [ -f "$MACHINES_NOT_UP_MARKER" ]; }; then
+    echo none
+  else echo "$want"; fi
+}
+
+# Machines are on, but did not come up this run: start_machines failed, or
+# there is no provisioner to make a machine for a pod. A ferry-shared default
+# would leave the Mac tainted and every pod that names no RuntimeClass Pending,
+# so until they do, it counts as none. Kept in FERRY_RUN, not the config file:
+# it is about this run, and the next 'ferry up' (or a start_machines that
+# succeeds) clears it and puts the taint back. The ConfigMap goes first, since
+# ferry-machined, if it is running, re-taints from it.
+MACHINES_NOT_UP_MARKER="$FERRY_RUN/machines-not-up"
+machines_not_up() {
+  mkdir -p "$FERRY_RUN" 2>/dev/null
+  : > "$MACHINES_NOT_UP_MARKER" 2>/dev/null
+  ferry_config_publish
+  ferry_apply_default_runtime
 }
 
 # A cluster that already exists keeps the machines and default runtime it was
@@ -2063,6 +2081,8 @@ cmd_up() {
 
   mkdir -p "$FERRY_HOME" "$FERRY_RUN"/{kubelet,pki,podlogs,containerlogs,volume-plugins,logs}
   rm -f "$FERRY_SOCK" "$FERRY_EXEC_SOCK" "$FERRY_STREAMER_SOCK" "$FERRY_PROXYD_SOCK" "$FERRY_GPUD_SOCK"
+  # A run that tries machines again; machines_not_up says so if they fail.
+  rm -f "$MACHINES_NOT_UP_MARKER"
   # This cluster is wanted again, so the login agent should treat its next
   # disappearance as a failure rather than as an intention.
   clear_stopped
@@ -2285,8 +2305,8 @@ EOF
   # ferry-machined reads the Node list to work out each machine's pod CIDR.
   if machines_enabled; then
     if ! start_machines; then
-      warn "machines did not start; mode 1 is unaffected"
-      echo "      ferry machines status"
+      warn "machines did not start"
+      machines_not_up
     fi
   fi
 
@@ -2677,8 +2697,13 @@ ferry_apply_default_runtime() {
   local want effective
   want="$(ferry_default_runtime)"; effective="$(ferry_default_runtime_effective)"
   if [ "$want" != "$effective" ]; then
-    warn "defaultRuntime ferry-shared needs machines; pods that name nothing stay on the Mac"
-    echo "      ferry machines enable     to turn them on"
+    if machines_enabled; then
+      warn "machines are not up; pods that name no RuntimeClass run on the Mac until they are"
+      echo "      ferry machines status     to see why; the next 'ferry up' tries again"
+    else
+      warn "defaultRuntime ferry-shared needs machines; pods that name nothing stay on the Mac"
+      echo "      ferry machines enable     to turn them on"
+    fi
   fi
   local mac_taint="" machine_taint=""
   case "$effective" in
@@ -2706,6 +2731,7 @@ ferry_apply_default_runtime() {
 }
 
 start_machines() {
+  rm -f "$MACHINES_NOT_UP_MARKER"
   machines_ready || return 1
 
   # The CRD and the DNS objects live in etcd, so they go whenever etcd's data
@@ -2885,7 +2911,7 @@ machine_registry_count() {
 start_provisioner() {
   [ -x "$here/bin/ferry-karpenter" ] || {
     warn "ferry-karpenter not built; machines must be declared by hand"
-    return 0; }
+    machines_not_up; return 0; }
 
   # Karpenter's own CRDs, and the NodePool that points at ferry. Applied on
   # every start for the same reason the Machine CRD is: 'ferry down --purge'
@@ -2900,15 +2926,15 @@ start_provisioner() {
   local dir="$here/manifests/machines/karpenter"
   if [ -d "$dir/crds" ]; then
     kube apply -f "$dir/crds" >/dev/null 2>&1 \
-      || { warn "could not install Karpenter's CRDs; machines must be declared by hand"; return 0; }
+      || { warn "could not install Karpenter's CRDs; machines must be declared by hand"; machines_not_up; return 0; }
     # Established, not merely created: the API server needs a moment before it
     # will accept an object of a kind it has just learned.
     kube wait --for condition=established --timeout=60s \
       crd/nodepools.karpenter.sh crd/nodeclaims.karpenter.sh \
       crd/ferrynodeclasses.ferry.dev >/dev/null 2>&1 \
-      || { warn "Karpenter's CRDs did not establish; machines must be declared by hand"; return 0; }
+      || { warn "Karpenter's CRDs did not establish; machines must be declared by hand"; machines_not_up; return 0; }
     kube apply -f "$dir/default-nodepool.yaml" >/dev/null 2>&1 \
-      || { warn "could not install the default NodePool; machines must be declared by hand"; return 0; }
+      || { warn "could not install the default NodePool; machines must be declared by hand"; machines_not_up; return 0; }
     # macOS pods no longer use machines: ferry-cri runs a ferry-macos-vm pod as a
     # VM sandbox on this Mac's own node (docs/design/macos-cri-sandbox.md), so
     # there is no macOS NodePool. Delete the old macOS pools a prior ferry left.
@@ -2962,6 +2988,7 @@ start_provisioner() {
   else
     warn "ferry-karpenter did not start; machines must be declared by hand"
     tail -3 "$FERRY_RUN/logs/ferry-karpenter.log" 2>/dev/null | sed 's/^/      /'
+    machines_not_up
   fi
 }
 
@@ -6289,7 +6316,7 @@ cmd_machines_enable() {
   if running ferry-machined; then
     warn "machines are already running"
   else
-    start_machines || return 1
+    start_machines || { machines_not_up; return 1; }
   fi
   ferry_config_migrate
   ferry_config_set machines true; ferry_config_claim

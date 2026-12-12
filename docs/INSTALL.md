@@ -333,8 +333,9 @@ config, which is the point of having one; `ferry init --force` starts again.
 cluster from before `ferry-shared` became the default has, such a pod goes
 wherever it fits: a ten-replica Deployment was measured splitting 5/5
 between the Mac and a machine. `ferry-vm` keeps it on the Mac. `ferry-shared`
-sends it to a machine, and waits for machines to be on before it does
-anything. It is applied as a taint on the other kind of node, the machines for
+sends it to a machine, and waits for machines to be on and up before it does
+anything: if they or their provisioner fail to start, `ferry up` warns and such
+pods run on the Mac until the next `ferry up` brings machines up. It is applied as a taint on the other kind of node, the machines for
 `ferry-vm` and the Macs for `ferry-shared`. Each RuntimeClass tolerates that
 taint, so `runtimeClassName` always gets a pod what it names. A pod that picks
 by `nodeSelector` alone does not carry the toleration, and needs the
