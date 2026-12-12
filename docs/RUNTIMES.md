@@ -18,7 +18,9 @@ run **native macOS** pods — Darwin processes for `xcodebuild`, the iOS
 simulator, `codesign` or any macOS-only tool — with two more classes in the
 same two modes. See [macOS pods](#macos-pods).
 
-`ferry-shared` needs machines turned on: `ferry machines enable`, or
+`ferry-shared` is the default for a pod that names no RuntimeClass. It needs
+machines, which a new cluster has on wherever the release carries a node image.
+For a cluster that has them off, use `ferry machines enable`, or set
 `machines: true` in [ferry's config](INSTALL.md#configuration). `ferry-vm`
 always works.
 
@@ -104,11 +106,13 @@ name a RuntimeClass. Where those pods go is the cluster's `defaultRuntime`:
 
 | `defaultRuntime` | a pod that names no RuntimeClass |
 |---|---|
-| `none` | goes wherever it fits. With machines on, that can split one Deployment across the Mac and a machine |
+| `ferry-shared`, the default | runs on a machine while machines are on, otherwise on the Mac |
 | `ferry-vm` | runs on the Mac |
-| `ferry-shared` | runs on a machine while machines are on, otherwise on the Mac |
+| `none` | goes wherever it fits. With machines on, that can split one Deployment across the Mac and a machine |
 
-`none` is what a cluster has until someone chooses; `ferry init` asks.
+A new cluster gets `ferry-shared`, and `ferry init` offers it for every
+purpose. A cluster made before `ferry-shared` became the default keeps `none`,
+written into its config file, until someone sets it.
 
 ```sh
 ferry config get defaultRuntime

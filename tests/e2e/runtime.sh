@@ -116,6 +116,16 @@ is "  machines moved into the file" "$(sed -n 's/^machines: //p' "$home/config.y
 is "  both markers removed" "$(ls "$home/durability" "$home/machines-enabled" 2>/dev/null | wc -l | tr -d ' ')" 0
 is "  etcd without fsync" "$(etcd_nofsync)" 1
 is "  machine disks without a barrier" "$(node_disk_sync)" none
+# No defaultRuntime anywhere and no etcd before it: a new cluster, so the
+# default is ferry-shared, which taints the Mac.
+is "  a new cluster's default runtime is ferry-shared" "$("$ferry" config get defaultRuntime)" ferry-shared
+is "  in the ConfigMap too" "$(cm_value defaultRuntime)" ferry-shared
+is "  so the Mac is tainted" "$(eventually 30 vm-per-pod taint_of "$mac")" vm-per-pod
+coredns_node="$(kubectl -n kube-system get pods -l k8s-app=kube-dns -o jsonpath='{.items[0].spec.nodeName}')"
+is "  and CoreDNS, which tolerates that, stays on the Mac" "$coredns_node" "$mac"
+kubectl run plain-a --image=busybox:1.36 --restart=Never -- sleep 3600 >/dev/null
+is "  a pod that names nothing gets a machine" "$(eventually 180 shared pod_mode plain-a)" shared
+kubectl delete pod plain-a --now >/dev/null 2>&1
 out="$("$ferry" up --durability power-loss 2>&1)"; rc=$?
 is "a different durability on a running cluster is refused" "$rc" 1
 contains "  saying what it is up with" "$out" "ferry is up with durability process-crash"
@@ -130,13 +140,14 @@ if command -v expect >/dev/null 2>&1; then
     expect -exact {choice: };                                   send \"\r\"
     expect -exact {Run machines as well};                       send \"\r\"
     expect -exact {Where should a pod that names no RuntimeClass run?}
-    expect -exact {choice: };                                   send \"\r\"
+    expect -exact {choice: };                                   send \"ferry-vm\r\"
     expect -exact {from a script if it were lost?};             send \"\r\"
     expect eof" 2>&1)"
   contains "every question asked, mode 2 included" "$out" "Where should a pod that names no RuntimeClass run?"
+  contains "  offering ferry-shared as dev's default" "$out" "ferry-vm to opt out)  (default)"
 else
   echo "  (expect not installed: answering from flags)"
-  "$ferry" init --force --purpose dev --yes </dev/null >/dev/null 2>&1
+  "$ferry" init --force --purpose dev --default-runtime ferry-vm --yes </dev/null >/dev/null 2>&1
 fi
 is "  purpose dev" "$("$ferry" config get purpose)" dev
 is "  durability power-loss" "$("$ferry" config get durability)" power-loss

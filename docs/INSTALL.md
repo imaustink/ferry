@@ -287,8 +287,8 @@ apiVersion: ferry.dev/v1alpha1
 kind: FerryConfig
 purpose: dev              # dev | ci | node -- recorded, not acted on
 durability: power-loss    # power-loss | process-crash
-machines: true            # whether mode 2 runs
-defaultRuntime: ferry-vm  # ferry-vm | ferry-shared | none
+machines: true                # whether mode 2 runs
+defaultRuntime: ferry-shared  # ferry-shared | ferry-vm | none
 ```
 
 `ferry init` asks what the cluster is for and writes it. Each purpose supplies
@@ -296,9 +296,19 @@ default answers, and `ferry init` still asks about every one:
 
 | purpose | machines | durability | defaultRuntime | for |
 |---|---|---|---|---|
-| `dev` | on, where available | `power-loss` | `ferry-vm` | a laptop you develop on |
+| `dev` | on, where available | `power-loss` | `ferry-shared` | a laptop you develop on |
 | `ci` | on, where available | `process-crash` | `ferry-shared` | clusters a script creates and deletes |
-| `node` | off | `power-loss` | `ferry-vm` | an always-on node holding what you would rebuild by hand |
+| `node` | on, where available | `power-loss` | `ferry-shared` | an always-on node holding what you would rebuild by hand |
+
+With no `ferry init` at all, a new cluster gets the same: machines on wherever
+the release carries a node image, and `ferry-shared`. A cluster that already
+existed before `ferry-shared` became the default keeps what it had, machines
+off and `none` unless it had turned machines on. ferry writes that into its
+config file the first time a newer ferry runs, so `ferry config` shows it.
+`ferry config set defaultRuntime ferry-shared` and `ferry machines enable` move
+it across. A cluster counts as existing while it has etcd data, so after
+`ferry down --purge` the next `ferry up` is a new cluster with the new
+defaults, unless its config file says otherwise.
 
 `ferry init --purpose ci --yes` answers from flags alone, for a script.
 
@@ -315,9 +325,10 @@ such as `ferry up --durability` or `ferry machines enable`, writes the file.
 you cannot see it. `ferry down --purge` deletes the cluster's data and keeps its
 config, which is the point of having one; `ferry init --force` starts again.
 
-**`defaultRuntime`** is where a pod that names no RuntimeClass runs. With
-`none`, which is also what every cluster from before this setting has, such a
-pod goes wherever it fits: a ten-replica Deployment was measured splitting 5/5
+**`defaultRuntime`** is where a pod that names no RuntimeClass runs, and
+`ferry-shared` unless the file says otherwise. With `none`, which is what every
+cluster from before `ferry-shared` became the default has, such a pod goes
+wherever it fits: a ten-replica Deployment was measured splitting 5/5
 between the Mac and a machine. `ferry-vm` keeps it on the Mac. `ferry-shared`
 sends it to a machine, and waits for machines to be on before it does
 anything. It is applied as a taint on the other kind of node, the machines for
@@ -491,7 +502,7 @@ own.
 | `FERRY_MERGE_KUBECONFIG` | the config file's `mergeKubeconfig`, else on | `0` to stop `ferry up` merging into `~/.kube/config` for this run. See [kubeconfig](#kubeconfig) |
 | `FERRY_NO_UPDATE_CHECK` | unset | `1` to stop `ferry up` and `ferry status` saying when a newer release is out. It is never said off a terminal. The check is one anonymous request to GitHub's releases API, made in the background at most once a day |
 | `FERRY_UPDATE_CACHE` | `~/.ferry-dist/latest-release` | where that check keeps the latest version it saw |
-| `FERRY_DEFAULT_RUNTIME` | the config file's `defaultRuntime`, else `none` | where a pod that names no RuntimeClass runs, for this run: `ferry-vm`, `ferry-shared` or `none`. See [Configuration](#configuration) |
+| `FERRY_DEFAULT_RUNTIME` | the config file's `defaultRuntime`, else `ferry-shared` | where a pod that names no RuntimeClass runs, for this run: `ferry-vm`, `ferry-shared` or `none`. See [Configuration](#configuration) |
 | `FERRY_MACHINE_DNS_IP` | `10.96.0.10` | the ClusterIP machines resolve through |
 | `FERRY_KUBE_PROXY_IMAGE` | `registry.k8s.io/kube-proxy:v1.34.11` | kube-proxy inside machines |
 | `FERRY_MACHINE_LIMIT_CPUS` | half the Mac's cores | total cpus the provisioner may commit to machines |
@@ -632,10 +643,12 @@ machine that is meant to be a worker. Rejoin with a fresh token.
 
 A release carries mode 2, where the node is the VM and pods inside it are
 ordinary Linux containers sharing its kernel ([MACHINES.md](MACHINES.md)). It is
-**off until you ask for it**:
+**on by default** for a new cluster, and a pod that names no RuntimeClass runs
+on a machine. Machines are made for pods as they need them, so there is nothing
+to declare. A machine can still be declared by hand:
 
 ```sh
-ferry machines enable
+ferry machines enable     # only for a cluster that has them off
 kubectl apply -f - <<'EOF'
 apiVersion: ferry.dev/v1alpha1
 kind: Machine
@@ -647,10 +660,13 @@ kubectl get machines
 
 Mode 2 is built through milestone 6: a `Machine` becomes a node, a pod that fits
 no node provisions a machine and consolidation reclaims it, and pods reach each
-other across both modes. It is off by default because it starts three more
-daemons and holds a vmnet network on every cluster, including the ones that
-will never run a machine, and because making it the default would change where
-every existing cluster's pods land. Enabling is remembered per cluster, so
+other across both modes. It is the default because provisioning removed the
+reason it was not: a machine is made to fit the pods waiting for it, so
+nothing is sized up front, and an empty one is taken away. It does start three
+more daemons and hold a vmnet network on every cluster, which `ferry machines
+disable` (or `machines: false`) avoids for a cluster that will never run one.
+Clusters made before it was the default keep machines off, so upgrading does
+not change where their pods land. The choice is remembered per cluster, so
 `ferry up` and the login agent bring machines back.
 
 The release ships the node image as an **OCI layout**, not as a disk. The first

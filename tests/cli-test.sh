@@ -457,12 +457,23 @@ else
   is "  ferry-shared, the ci default" "$(wiz_value defaultRuntime)" ferry-shared
   is "  process-crash, the ci default" "$(wiz_value durability)" process-crash
 
-  out="$(wizard "$wiz/with" "choice: " "3" "Run machines as well" "" "from a script if it were lost?" "")"
+  out="$(wizard "$wiz/with" "choice: " "3" "Run machines as well" "" \
+    "Where should a pod that names no RuntimeClass run?" "" "from a script if it were lost?" "")"
   lacks "node, taking every default" "$out" "EXPECT-TIMEOUT"
-  is "  machines off, the node default" "$(wiz_value machines)" false
+  is "  machines on, the node default" "$(wiz_value machines)" true
+  is "  ferry-shared, the node default" "$(wiz_value defaultRuntime)" ferry-shared
+  is "  power-loss, the node default" "$(wiz_value durability)" power-loss
+
+  out="$(wizard "$wiz/with" "choice: " "1" "Run machines as well" "" \
+    "Where should a pod that names no RuntimeClass run?" "" "from a script if it were lost?" "")"
+  lacks "dev, taking every default" "$out" "EXPECT-TIMEOUT"
+  is "  machines on, the dev default" "$(wiz_value machines)" true
+  is "  ferry-shared, the dev default" "$(wiz_value defaultRuntime)" ferry-shared
+
+  out="$(wizard "$wiz/with" "choice: " "1" "Run machines as well" "n" "from a script if it were lost?" "")"
+  lacks "dev with machines turned down" "$out" "EXPECT-TIMEOUT"
   lacks "  so the runtime is not asked about" "$out" "Where should a pod"
   is "  and is ferry-vm" "$(wiz_value defaultRuntime)" ferry-vm
-  is "  power-loss, the node default" "$(wiz_value durability)" power-loss
 
   out="$(wizard "$wiz/with" "choice: " "production" "one of 1-3" "dev" \
     "Run machines as well" "y" "Where should a pod that names no RuntimeClass run?" "none" \
@@ -486,6 +497,39 @@ else
     FERRY_NODE_IMAGE="$wiz/with/node-image/oci" "$wiz/with/ferry" init --purpose ci --yes </dev/null >/dev/null 2>&1
   is "--purpose ci --yes with mode 2 built turns machines on" "$(wiz_value machines)" true
   is "  and defaults to ferry-shared" "$(wiz_value defaultRuntime)" ferry-shared
+
+  # No file at all: a new cluster gets machines and ferry-shared; one that
+  # already exists keeps what it was made with, written into its file.
+  nofile() { # root home -> runs 'ferry config get' for both keys, prints "machines runtime"
+    printf '%s %s' \
+      "$(env FERRY_HOME="$2" FERRY_RUN="$wiz/run" FERRY_PROFILE=wiztest FERRY_PROFILES="$wiz/profiles" \
+           FERRY_NODE_IMAGE="$1/node-image/oci" "$1/ferry" config get machines 2>/dev/null)" \
+      "$(env FERRY_HOME="$2" FERRY_RUN="$wiz/run" FERRY_PROFILE=wiztest FERRY_PROFILES="$wiz/profiles" \
+           FERRY_NODE_IMAGE="$1/node-image/oci" "$1/ferry" config get defaultRuntime 2>/dev/null)"
+  }
+  rm -rf "$wiz/home"; mkdir -p "$wiz/home"
+  is "a new cluster with mode 2 built: machines and ferry-shared" "$(nofile "$wiz/with" "$wiz/home")" "true ferry-shared"
+  if [ ! -e "$wiz/home/config.yaml" ]; then ok "  and nothing is written for it"; else bad "  and nothing is written for it"; fi
+  is "a new cluster without mode 2 built: no machines, ferry-shared waiting" "$(nofile "$wiz/without" "$wiz/home")" "false ferry-shared"
+  mkdir -p "$wiz/home/etcd"
+  is "a cluster that already exists keeps machines off and none" "$(nofile "$wiz/with" "$wiz/home")" "false none"
+  cfg="$(cat "$wiz/home/config.yaml" 2>/dev/null)"
+  contains "  written into its file" "$cfg" "defaultRuntime: none"
+  contains "  which says where it came from" "$(head -1 "$wiz/home/config.yaml")" "Kept from an earlier ferry"
+  env FERRY_HOME="$wiz/home" FERRY_RUN="$wiz/run" FERRY_PROFILE=wiztest FERRY_PROFILES="$wiz/profiles" \
+    FERRY_NODE_IMAGE="$wiz/with/node-image/oci" "$wiz/with/ferry" init --purpose dev --yes </dev/null >/dev/null 2>&1
+  is "  and ferry init still runs on it, unforced" "$?" 0
+  is "  choosing ferry-shared" "$(wiz_value defaultRuntime)" ferry-shared
+  rm -rf "$wiz/home"; mkdir -p "$wiz/home/etcd"; : > "$wiz/home/machines-enabled"
+  is "an existing cluster with the old machines marker keeps them on" "$(nofile "$wiz/with" "$wiz/home")" "true none"
+  rm -rf "$wiz/home"; mkdir -p "$wiz/home/etcd"
+  printf 'apiVersion: ferry.dev/v1alpha1\nkind: FerryConfig\ndurability: power-loss\ndefaultRuntime: ferry-vm\n' > "$wiz/home/config.yaml"
+  is "an existing cluster's own choices are kept, and only gaps filled" "$(nofile "$wiz/with" "$wiz/home")" "false ferry-vm"
+  env FERRY_HOME="$wiz/home" FERRY_RUN="$wiz/run" FERRY_PROFILE=wiztest FERRY_PROFILES="$wiz/profiles" \
+    FERRY_NODE_IMAGE="$wiz/with/node-image/oci" "$wiz/with/ferry" init --purpose dev --yes </dev/null >/dev/null 2>&1
+  is "  and ferry init will not overwrite a file somebody wrote" "$?" 1
+  rm -rf "$wiz/home"; mkdir -p "$wiz/home"; echo worker > "$wiz/home/role"
+  is "a joined Mac runs no machines" "$(nofile "$wiz/with" "$wiz/home")" "false ferry-shared"
 fi
 echo
 
@@ -559,7 +603,7 @@ FERRY_DEFAULT_RUNTIME=ferry-shared
 is "FERRY_DEFAULT_RUNTIME overrides the file for one run" "$(ferry_default_runtime)" ferry-shared
 unset FERRY_DEFAULT_RUNTIME
 printf 'defaultRuntime: ferry-kata\n' > "$FERRY_CONFIG"
-is "a value that is not a runtime is no default" "$(ferry_default_runtime)" none
+is "a value that is not a runtime falls back to the default" "$(ferry_default_runtime)" ferry-shared
 
 # The copy in the cluster.
 publish() { # config... -> the ConfigMap applied
