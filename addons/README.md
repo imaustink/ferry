@@ -17,8 +17,9 @@ on applies it again, which is how one is upgraded after the repo moves on.
 
 Every row was enabled on a running cluster, used for what it is for, and
 disabled again with nothing left behind. Memory is each pod VM's
-`phys_footprint` on the Mac, idle after enabling. A pod here is a virtual
-machine, so the pod count is the cost.
+`phys_footprint` on the Mac, idle after enabling, with each pod as its own
+virtual machine (`ferry-vm`), so the pod count is the cost. On a machine
+(`ferry-shared`) the same pods share a kernel and cost much less.
 
 | addon | version | pods | Mac memory | verified by |
 |---|---|--:|--:|---|
