@@ -568,29 +568,85 @@ ferry_default_runtime_effective() {
 # made with, when those defaults were off and none. Written into its config
 # file, once, so 'ferry config' shows it and 'ferry config set defaultRuntime
 # ferry-shared' is the way across. A cluster exists while it has etcd data;
-# '--purge' deletes that, so the next 'ferry up' is a new cluster and gets the
-# new defaults. Run on every command, before anything reads either setting:
-# 'ferry status' on an upgraded install must not report machines a cluster
-# that is still running does not have.
+# '--purge' deletes that, and what this wrote with it (ferry_config_forget_kept),
+# so the next 'ferry up' is a new cluster and gets the new defaults. Run on
+# every command, before anything reads either setting: 'ferry status' on an
+# upgraded install must not report machines a cluster that is still running
+# does not have.
 #
-# A file this makes from nothing says so on its first line, so 'ferry init'
-# can tell it from a configuration somebody chose (ferry_config_only_kept).
+# A cluster this ferry made is told apart by FERRY_NEW_DEFAULTS_MARKER, which
+# its first 'ferry up' leaves before there is etcd data (ferry_mark_new_cluster).
+# Nothing goes into its config file for it: machines off only because the node
+# image is not built yet is not a choice, and a checkout that runs 'ferry
+# node-image' after its first 'ferry up' should get them.
+#
+# A defaultRuntime that is not a runtime counts as missing: before, it meant
+# none, and the new fallback would move that cluster's pods.
+#
+# Each value this writes carries FERRY_CONFIG_KEPT_NOTE, so '--purge' can take
+# exactly those back out of a file somebody wrote. A file this makes from
+# nothing says so on its first line, so 'ferry init' can tell it from a
+# configuration somebody chose (ferry_config_only_kept), and '--purge' removes it.
 FERRY_CONFIG_KEPT_LINE="# Kept from an earlier ferry: this cluster's machines and defaultRuntime."
+FERRY_CONFIG_KEPT_NOTE="# kept from an earlier ferry"
+FERRY_NEW_DEFAULTS_MARKER="$FERRY_HOME/new-defaults"
 ferry_config_keep_old_defaults() {
   [ -d "$FERRY_HOME/etcd" ] || return 0
-  [ -n "$(ferry_config_get machines)" ] && [ -n "$(ferry_config_get defaultRuntime)" ] && return 0
-  if [ ! -f "$FERRY_CONFIG" ]; then
-    mkdir -p "$(dirname "$FERRY_CONFIG")" 2>/dev/null
-    printf '%s\napiVersion: %s\nkind: FerryConfig\n' "$FERRY_CONFIG_KEPT_LINE" "$FERRY_CONFIG_API" \
-      > "$FERRY_CONFIG" 2>/dev/null || return 0
+  [ -f "$FERRY_NEW_DEFAULTS_MARKER" ] && return 0
+  ferry_config_has_old_defaults && return 0
+  # Written even when the lock cannot be had: a cluster that went on without
+  # its old defaults would start machines under it, which is worse than the
+  # lost update the lock is there to prevent.
+  local locked=""; ferry_config_lock && locked=1
+  # Again under the lock: another command may have filled it meanwhile.
+  if ! ferry_config_has_old_defaults; then
+    if [ ! -f "$FERRY_CONFIG" ]; then
+      mkdir -p "$(dirname "$FERRY_CONFIG")" 2>/dev/null
+      printf '%s\napiVersion: %s\nkind: FerryConfig\n' "$FERRY_CONFIG_KEPT_LINE" "$FERRY_CONFIG_API" \
+        > "$FERRY_CONFIG.tmp.$$" 2>/dev/null && mv "$FERRY_CONFIG.tmp.$$" "$FERRY_CONFIG"
+    fi
+    if [ -f "$FERRY_CONFIG" ]; then
+      if [ -z "$(ferry_config_get machines)" ]; then
+        if [ -f "$MACHINES_MARKER" ]; then ferry_config_set machines "true  $FERRY_CONFIG_KEPT_NOTE"
+        else ferry_config_set machines "false  $FERRY_CONFIG_KEPT_NOTE"; fi
+      fi
+      ferry_config_check defaultRuntime "$(ferry_config_get defaultRuntime)" >/dev/null 2>&1 \
+        || ferry_config_set defaultRuntime "none  $FERRY_CONFIG_KEPT_NOTE"
+    fi
   fi
-  if [ -z "$(ferry_config_get machines)" ]; then
-    if [ -f "$MACHINES_MARKER" ]; then ferry_config_set machines true
-    else ferry_config_set machines false; fi
-  fi
-  [ -n "$(ferry_config_get defaultRuntime)" ] || ferry_config_set defaultRuntime none
+  [ -n "$locked" ] && ferry_config_unlock
   return 0
 }
+# Whether the file already says both: machines, and a defaultRuntime that is
+# a runtime.
+ferry_config_has_old_defaults() {
+  [ -n "$(ferry_config_get machines)" ] \
+    && ferry_config_check defaultRuntime "$(ferry_config_get defaultRuntime)" >/dev/null 2>&1
+}
+# Left by 'ferry up' for a cluster it is about to make, before etcd has data,
+# so the next command does not take it for one from an earlier ferry. It is
+# the cluster's, like its etcd data, and '--purge' takes it.
+ferry_mark_new_cluster() {
+  [ -d "$FERRY_HOME/etcd" ] || : > "$FERRY_NEW_DEFAULTS_MARKER"
+}
+# The config file's writers that run on their own -- the login agent's 'ferry
+# up' beside a 'ferry status' typed at the same moment -- each read, change and
+# rename the whole file, and the later rename would lose the earlier one's key.
+# A directory is the lock, since mkdir either makes it or fails. Waited for
+# briefly; one older than a minute belonged to a command that died holding it
+# and is taken over. Otherwise a failure, after about three seconds.
+ferry_config_lock() {
+  local lock="$FERRY_CONFIG.lock" i=0
+  mkdir -p "$(dirname "$FERRY_CONFIG")" 2>/dev/null
+  while ! mkdir "$lock" 2>/dev/null; do
+    if [ -n "$(find "$lock" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then
+      rmdir "$lock" 2>/dev/null; continue
+    fi
+    i=$((i + 1)); [ "$i" -le 30 ] || return 1
+    sleep 0.1
+  done
+}
+ferry_config_unlock() { rmdir "$FERRY_CONFIG.lock" 2>/dev/null; return 0; }
 # Whether the config file holds nothing but what ferry_config_keep_old_defaults
 # wrote into a file of its own making.
 ferry_config_only_kept() {
@@ -599,12 +655,45 @@ ferry_config_only_kept() {
            if (k != "apiVersion" && k != "kind" && k != "machines" && k != "defaultRuntime") found = 1 }
          END { exit !found }' "$FERRY_CONFIG"
 }
+# A setting somebody chose makes a kept file theirs: the first line that said
+# ferry made it goes, so 'ferry init' and '--purge' leave it alone.
+ferry_config_claim() {
+  if [ "$(head -1 "$FERRY_CONFIG" 2>/dev/null)" = "$FERRY_CONFIG_KEPT_LINE" ]; then
+    local tmp="$FERRY_CONFIG.tmp.$$"
+    tail -n +2 "$FERRY_CONFIG" > "$tmp" && mv "$tmp" "$FERRY_CONFIG"
+  fi
+  return 0
+}
+# What '--purge' takes with the cluster: a file ferry made only for it, or
+# the values ferry_config_keep_old_defaults wrote into somebody's file. What
+# they wrote themselves stays.
+ferry_config_forget_kept() {
+  rm -f "$FERRY_NEW_DEFAULTS_MARKER"
+  [ -f "$FERRY_CONFIG" ] || return 0
+  if ferry_config_only_kept; then
+    rm -f "$FERRY_CONFIG"
+    echo "  the config file kept for this cluster is gone; the next 'ferry up' is a new cluster"
+    return 0
+  fi
+  local key
+  for key in machines defaultRuntime; do
+    if grep -q "^$key: .*  $FERRY_CONFIG_KEPT_NOTE\$" "$FERRY_CONFIG"; then
+      ferry_config_unset "$key"
+      echo "  $key, kept from an earlier ferry, is gone from $FERRY_CONFIG"
+    fi
+  done
+  return 0
+}
 
 # Move what the marker files recorded into the config file, once, and remove
 # them, so there is one place a setting lives. Only fills keys the file does
 # not already have: a file someone wrote wins over a marker nobody remembers.
 ferry_config_migrate() {
   local v
+  { [ -f "$DURABILITY_MARKER" ] || [ -f "$MACHINES_MARKER" ]; } || return 0
+  # Under the lock ferry_config_keep_old_defaults takes, which reads the
+  # machines marker this removes. Not migrated this time if it is held.
+  ferry_config_lock || return 0
   if [ -f "$DURABILITY_MARKER" ]; then
     if [ -z "$(ferry_config_get durability)" ]; then
       v="$(durability_normalize "$(cat "$DURABILITY_MARKER" 2>/dev/null)")"
@@ -616,6 +705,7 @@ ferry_config_migrate() {
     [ -n "$(ferry_config_get machines)" ] || ferry_config_set machines true
     rm -f "$MACHINES_MARKER"
   fi
+  ferry_config_unlock
   return 0
 }
 # Where the node image lives in a checkout and in a release. 'ferry node-image'
@@ -1980,16 +2070,7 @@ cmd_up() {
   # A server can be started again from FERRY_HOME alone; a worker cannot.
   echo server > "$FERRY_HOME/role"
   ferry_config_migrate
-  # A new cluster writes down what it is made with, before it has etcd data.
-  # Otherwise the next command finds etcd data and no setting, takes it for a
-  # cluster from before ferry-shared was the default, and writes none
-  # (ferry_config_keep_old_defaults). machines as it is in effect here: on
-  # where there is a node image, off where there is none.
-  if [ ! -d "$FERRY_HOME/etcd" ]; then
-    [ -n "$(ferry_config_get machines)" ] \
-      || ferry_config_set machines "$(machines_enabled && echo true || echo false)"
-    [ -n "$(ferry_config_get defaultRuntime)" ] || ferry_config_set defaultRuntime ferry-shared
-  fi
+  ferry_mark_new_cluster
   [ -n "$want_durability" ] && ferry_config_set durability "$want_durability"
 
   # --mac-image: bake this Mac's golden macOS image now if none is cached, before
@@ -6128,6 +6209,9 @@ cmd_down() {
       rm -f "$MACHINES_MARKER"
       echo "  the old machines marker is gone; the next 'ferry up' follows the config file"
     fi
+    # What ferry wrote into the config file only to keep this cluster as it
+    # was goes with it, so the next 'ferry up' is a new cluster.
+    ferry_config_forget_kept
     ok "cluster data purged"
     kubeconfig_forget
     # The config file is the other kind of thing: not the cluster's data but
@@ -6208,7 +6292,7 @@ cmd_machines_enable() {
     start_machines || return 1
   fi
   ferry_config_migrate
-  ferry_config_set machines true
+  ferry_config_set machines true; ferry_config_claim
   # A ferry-shared default waits for machines; now there are some.
   ferry_config_publish
   ferry_apply_default_runtime
@@ -6241,7 +6325,7 @@ cmd_machines_disable() {
   # The setting first, so a crash between here and the kills does not leave a
   # cluster that restarts machines its operator just turned off.
   ferry_config_migrate
-  ferry_config_set machines false
+  ferry_config_set machines false; ferry_config_claim
   stop_machines
   # A ferry-shared default tainted the Macs so pods would go to machines; with
   # none left, that taint would leave nothing able to run a pod.
@@ -7127,6 +7211,7 @@ cmd_config() {
       fi
       ferry_config_migrate
       ferry_config_set "$key" "$value"
+      ferry_config_claim
       ok "$key: $value  ($FERRY_CONFIG)"
       ferry_config_takes_effect "$key" ;;
     unset)

@@ -316,7 +316,7 @@ FERRY_CONFIG="$cfg_scratch/config.yaml"
 DURABILITY_MARKER="$cfg_scratch/durability"; MACHINES_MARKER="$cfg_scratch/machines-enabled"
 unset FERRY_DURABILITY
 eval "$(grep '^FERRY_CONFIG_API=' "$repo/ferry")"
-for fn in ferry_config_get ferry_config_set ferry_config_unset ferry_config_migrate \
+for fn in ferry_config_get ferry_config_set ferry_config_unset ferry_config_migrate ferry_config_lock ferry_config_unlock \
           durability_normalize ferry_durability machines_enabled; do
   eval "$(sed -n "/^$fn()/,/^}/p" "$repo/ferry")"
 done
@@ -531,6 +531,95 @@ else
   rm -rf "$wiz/home"; mkdir -p "$wiz/home"; echo worker > "$wiz/home/role"
   is "a joined Mac runs no machines" "$(nofile "$wiz/with" "$wiz/home")" "false ferry-shared"
 fi
+echo
+
+# --- a new cluster against one from an earlier ferry -------------------------
+#
+# The steps of 'ferry up' and 'ferry down --purge' that decide which a cluster
+# is, run as they run there, with every other command through the real CLI.
+printf '\033[1m%s\033[0m\n' "a new cluster gets the new defaults, an old one keeps its own"
+nd="$sandbox/newdefaults"
+for kind in with without; do
+  mkdir -p "$nd/$kind/lib" "$nd/$kind/bin"
+  cp "$repo/ferry" "$nd/$kind/ferry"; cp "$repo"/lib/*.sh "$nd/$kind/lib/"
+done
+for b in ferry-machined ferry-node; do printf '#!/bin/sh\n' > "$nd/with/bin/$b"; chmod +x "$nd/with/bin/$b"; done
+mkdir -p "$nd/with/node-image/oci"
+ndf() { # root ferry-args...
+  local root="$1"; shift
+  env FERRY_HOME="$nd/home" FERRY_RUN="$nd/run" FERRY_PROFILE=ndtest FERRY_PROFILES="$nd/profiles" \
+    FERRY_NODE_IMAGE="$root/node-image/oci" "$root/ferry" "$@" </dev/null 2>&1
+}
+both() { printf '%s %s' "$(ndf "$1" config get machines)" "$(ndf "$1" config get defaultRuntime)"; }
+# The functions 'ferry up' and 'ferry down --purge' call, in a subshell with
+# the same environment.
+ndfn() { # fn
+  ( export FERRY_HOME="$nd/home" FERRY_RUN="$nd/run" FERRY_PROFILE=ndtest FERRY_PROFILES="$nd/profiles"
+    FERRY_CONFIG="$nd/home/config.yaml" FERRY_CONFIG_API=ferry.dev/v1alpha1
+    FERRY_NEW_DEFAULTS_MARKER="$FERRY_HOME/new-defaults"
+    eval "$(grep '^FERRY_CONFIG_KEPT_' "$repo/ferry")"
+    for fn in ferry_config_get ferry_config_unset ferry_config_only_kept ferry_mark_new_cluster ferry_config_forget_kept; do
+      eval "$(sed -n "/^$fn()/,/^}/p" "$repo/ferry")"
+    done
+    "$1" )
+}
+# 'ferry up' on a checkout that has not built its node image yet, then the
+# image: INSTALL.md's from-source order.
+rm -rf "$nd/home"; mkdir -p "$nd/home"
+ndfn ferry_mark_new_cluster; mkdir -p "$nd/home/etcd"
+if [ ! -e "$nd/home/config.yaml" ]; then ok "'ferry up' writes no config file for a new cluster"
+else bad "'ferry up' writes no config file for a new cluster"; fi
+is "  which, with no node image yet, waits for machines" "$(both "$nd/without")" "false ferry-shared"
+is "  and has them once the node image is built" "$(both "$nd/with")" "true ferry-shared"
+if [ ! -e "$nd/home/config.yaml" ]; then ok "  and still nothing is written for it"
+else bad "  and still nothing is written for it"; fi
+ndf "$nd/with" init --purpose ci --yes >/dev/null
+is "  so 'ferry init' after 'ferry up' runs unforced" "$?" 0
+
+# An upgraded cluster, then 'down --purge', then a new one.
+rm -rf "$nd/home"; mkdir -p "$nd/home/etcd"
+is "a cluster from an earlier ferry keeps machines off and none" "$(both "$nd/with")" "false none"
+ndfn ferry_config_forget_kept >/dev/null; rm -rf "$nd/home/etcd"
+if [ ! -e "$nd/home/config.yaml" ]; then ok "  and '--purge' takes the file kept for it"
+else bad "  and '--purge' takes the file kept for it"; fi
+ndfn ferry_mark_new_cluster; mkdir -p "$nd/home/etcd"
+is "  so the next 'ferry up' is a new cluster" "$(both "$nd/with")" "true ferry-shared"
+
+# The same in a file somebody wrote: their keys stay, ferry's go.
+rm -rf "$nd/home"; mkdir -p "$nd/home/etcd"
+printf 'apiVersion: ferry.dev/v1alpha1\nkind: FerryConfig\ndurability: process-crash\n' > "$nd/home/config.yaml"
+is "an old cluster's own file gets the old defaults added" "$(both "$nd/with")" "false none"
+ndfn ferry_config_forget_kept >/dev/null; rm -rf "$nd/home/etcd"
+cfg="$(cat "$nd/home/config.yaml")"
+contains "  and '--purge' keeps what its owner wrote" "$cfg" "durability: process-crash"
+lacks "  but not machines" "$cfg" "machines:"
+lacks "  or defaultRuntime" "$cfg" "defaultRuntime:"
+
+# A kept file somebody then changes is theirs.
+rm -rf "$nd/home"; mkdir -p "$nd/home/etcd"
+both "$nd/with" >/dev/null
+ndf "$nd/with" config set defaultRuntime ferry-vm >/dev/null
+lacks "a kept file somebody sets a value in loses its first line" "$(head -1 "$nd/home/config.yaml")" "Kept from an earlier ferry"
+ndf "$nd/with" init --purpose ci --yes >/dev/null
+is "  so 'ferry init' will not overwrite it" "$?" 1
+ndfn ferry_config_forget_kept >/dev/null
+contains "  and '--purge' keeps their choice" "$(cat "$nd/home/config.yaml")" "defaultRuntime: ferry-vm"
+
+# A value that is not a runtime meant none before; it still does.
+rm -rf "$nd/home"; mkdir -p "$nd/home/etcd"
+printf 'apiVersion: ferry.dev/v1alpha1\nkind: FerryConfig\nmachines: false\ndefaultRuntime: ferry-kata\n' > "$nd/home/config.yaml"
+is "an old cluster's misspelled defaultRuntime stays none" "$(both "$nd/with")" "false none"
+
+# Another command holding the lock: this one waits briefly, then writes the
+# old defaults anyway, and leaves the other's lock alone. A lock left by a
+# command that died is taken over, and released.
+rm -rf "$nd/home"; mkdir -p "$nd/home/etcd" "$nd/home/config.yaml.lock"
+is "a held lock: the old defaults are still kept" "$(ndf "$nd/with" config get defaultRuntime)" none
+if [ -d "$nd/home/config.yaml.lock" ]; then ok "  and the holder's lock is left alone"
+else bad "  and the holder's lock is left alone"; fi
+rm -f "$nd/home/config.yaml"; touch -t 200001010000 "$nd/home/config.yaml.lock"
+is "a stale lock is taken over" "$(both "$nd/with")" "false none"
+if [ ! -e "$nd/home/config.yaml.lock" ]; then ok "  and released"; else bad "  and released"; fi
 echo
 
 # --- the default runtime, against a kubectl that records ------------------
