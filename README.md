@@ -2,29 +2,52 @@
 
 # ferry
 
-Kubernetes on a Mac with **nothing to size and nothing to wait for**.
+**Kubernetes on the Mac, faster and leaner than a Linux VM running Docker
+running Kubernetes, and working toward production grade.**
 
-There is no Linux VM to allocate memory to before you start, no machine to keep
-running between sessions, and no boot to sit through. A pod is a virtual machine
-that starts in **a third of a second**, and the control plane is native Mach-O
-processes on macOS, so `ferry up` starts a few processes, not a VM.
+Most ways to run Kubernetes on a Mac stack three layers: a Linux VM sized
+before you start, Docker inside it, and a cluster inside Docker. ferry removes
+the layers. etcd, the API server, the controller manager and the scheduler run
+as native macOS processes, and so does the Mac's own kubelet. Workloads run on
+Apple's Virtualization framework directly, with nothing nested and no Docker
+Desktop anywhere.
 
-|  | what you size up front | what it costs idle |
-|---|---|---|
-| Docker Desktop / colima / kind | a Linux VM: memory and CPUs, before the first pod | the whole VM, used or not |
-| kiac / Orchard | a node VM, per node | 2–4 GB per node, idle or not |
-| **ferry** | nothing | nothing. Pods pay for the pages they touch |
+On the same Mac, against kind and minikube on the same Kubernetes
+([how it was measured](#how-it-compares)):
 
-The last column is measured. 128 pod VMs configured with 512 MiB each, 64 GiB
-asked for, consumed **1.6 GiB** of host memory, because guests are lazily
-backed and pay for the pages they actually touch. Sizing is a guess you make
-before you know the answer. Here you ask for what the workload says it wants,
-and the Mac spends what the workload uses.
+| | ferry | kind | minikube |
+|:--|--:|--:|--:|
+| a usable cluster | **12.4 s** | 25.8 s | 29.4 s |
+| idle memory on the Mac | **432 MiB** | 4,148 MiB | 3,632 MiB |
+| idle CPU | **2.7%** | 29.4% | 27.8% |
+| memory you size before the first pod | **none** | Docker's VM | Docker's VM |
+| etcd writes survive power loss | **yes** | no | no |
 
-Startup is measured too. The hypervisor starts a VM in 0.06–0.09s and the guest
-reaches userspace in ~0.12s, so a real Alpine pod is up in **0.33s** and answers
-ping from the Mac in 0.34ms. The 128th VM starts as fast as the first. Nothing
-is nested, and there is no node VM in the path.
+Speed is half the point. The other half is a cluster you can keep: writes are
+durable by default, the control plane upgrades in place without dropping a
+request, NetworkPolicy is enforced, and more than one Mac can join one cluster.
+The goal is **production-grade Kubernetes on macOS**. ferry is not there yet,
+and [the road to production](#the-road-to-production) lists what is missing.
+
+### How it runs a pod
+
+A pod runs one of three ways, chosen with `runtimeClassName`
+([docs/RUNTIMES.md](docs/RUNTIMES.md)):
+
+| runtime class | a pod is | for |
+|:--|:--|:--|
+| `ferry-shared` | a container on a Linux node VM, a *machine*, sharing its kernel | density: about 14 MiB a pod |
+| `ferry-vm` | a virtual machine of its own, with its own kernel | isolation: about 133 MiB an idle pod, booted in a third of a second |
+| `ferry-macos-vm` | a macOS VM of its own | Darwin workloads |
+
+Nothing is sized up front. Machines are made by Karpenter, with
+ferry as its cloud provider, to fit the pods waiting for them, and taken away
+when they are empty ([docs/MACHINES.md](docs/MACHINES.md)). Pod VMs are lazily
+backed: 128 of them configured with 512 MiB each used 1.6 GiB of the Mac.
+
+A new cluster starts with machines off, so pods run as `ferry-vm` until
+`ferry machines enable` or a `ferry init` that turns them on. The docs call
+the two *mode 2* (machines) and *mode 1* (a VM per pod).
 
 ## Quick start
 
@@ -35,7 +58,7 @@ curl -sfL https://get.ferry.kurpuis.com | sh -    # installs ferry and kubectl, 
 
 kubectl create deployment web --image=nginx --replicas=3
 kubectl expose deployment web --port=80 --type=LoadBalancer
-curl http://localhost                               # served by one of three pod VMs
+curl http://localhost                               # served by one of the three pods
 
 ferry down                                          # stop it; 'ferry up' brings it back
 ```
@@ -225,8 +248,8 @@ ingress-nginx and Traefik, a registry, the Kubernetes Dashboard and Headlamp,
 cert-manager, the Gateway API CRDs and Envoy Gateway, kube-state-metrics and a
 single Prometheus. `enable` waits until the addon works and says why when it
 does not. `disable` removes exactly what was applied. Upstream manifests are
-fetched by sha256 and cached, so a second enable needs no network. Every pod is
-a VM of roughly 300 MiB, so the addons are the lean variants, and
+fetched by sha256 and cached, so a second enable needs no network. A pod VM
+costs roughly 300 MiB, so the addons are the lean variants, and
 [addons/README.md](addons/README.md) lists each one's pods and measured memory.
 
 ### Limits worth knowing
@@ -525,29 +548,54 @@ because the guest kernel allocates a `struct page` per 4 KiB of it at boot. So
 15 GiB cost 1,538 MiB idle against 1,182 and bought nothing. The 20-pod burst is
 1.22–1.26 s across 2, 4, 8 and 15 GiB, medians of three.
 
-Pod semantics follow from the VM boundary. One VM is one network stack, so
-containers in a pod share localhost and IPC by construction, with no pause
-container and no network namespace plumbing.
+**Mode 1 is the isolation choice, and mode 2 the efficient one.** A pod VM
+costs a kernel's worth of memory and a boot, and buys a kernel of its own:
+containers in it share localhost and IPC with no pause container, and nothing
+it does reaches another pod's kernel. A machine's pods are ordinary containers,
+~45 ms to start against ~300 ms for a pod VM, at a fraction of the memory.
+There is nothing to size in either. A pod that fits nowhere causes a machine
+shaped to fit it, and an idle machine is taken away again, which is what
+returns its memory, since a VM that keeps running keeps the pages it has
+touched. [docs/MACHINES.md](docs/MACHINES.md) is the case for machines and
+what they cost.
 
-None of that changes if you want density instead. A `Machine` is a Linux node
-VM whose pods are ordinary containers sharing its kernel, ~45ms to start one
-against ~300ms for a pod VM, and a pod picks with
-`runtimeClassName: ferry-shared` or `ferry-vm` ([docs/RUNTIMES.md](docs/RUNTIMES.md)).
-There is still nothing to size up front, because you never size a machine. A
-pod that fits nowhere causes a machine shaped to fit it, and an idle machine is
-taken away again. Taking it away is what returns its memory, since a VM that
-keeps running keeps the pages it has touched. Machines are off until
-`ferry machines enable`, or a `ferry init` for development or CI.
-[docs/MACHINES.md](docs/MACHINES.md) is the case for them and what they cost.
+## The road to production
+
+ferry aims to be Kubernetes you can run for real on a Mac: a cluster that holds
+data you care about, upgrades without an outage, keeps workloads apart, and
+spans more than one Mac. Much of that is in place:
+
+- etcd acknowledges a write only once it is on the SSD, by default.
+- The control plane and each node upgrade in place, with no failed request
+  under a 50 ms probe, and roll back ([docs/UPGRADES.md](docs/UPGRADES.md)).
+- RBAC, NodeRestriction and a certificate per node; NetworkPolicy enforced in
+  each pod and at the edge; pods mount only their own volumes and what the Mac
+  offers.
+- What may change between 1.x releases is written down
+  ([docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
+
+What stands between that and production grade, among others:
+
+- **One etcd member and one API server.** There is no high availability, and
+  an etcd version change would be an outage.
+- **It starts at login, not at boot.** `Virtualization.framework` needs a user
+  session, and a Mac that joined another cluster does not come back after a
+  reboot without a fresh token.
+- **A volume lives on one Mac**, and a ReadWriteMany volume does not keep
+  `chown`.
+- **More than one Mac has been simulated, not measured** on two physical Macs.
+- **A hostPath** of type `DirectoryOrCreate` is still created on the Mac
+  before the mount is refused.
+
+[docs/GAPS.md](docs/GAPS.md) is the full list, each item measured against a
+running cluster.
 
 ## Status
 
-What has been proven, and where it was measured.
-[docs/GAPS.md](docs/GAPS.md) is what ferry does not do yet, measured against
-kind and minikube. [docs/HANDOFF.md](docs/HANDOFF.md) is the architecture and
-the gotchas that cost time, as they stood when `ferry-cri` first ran pods.
-[docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) is what stays stable across 1.x
-releases, [CHANGELOG.md](CHANGELOG.md) what changed, and
+What works, and where it was measured.
+[docs/HANDOFF.md](docs/HANDOFF.md) is the architecture and the gotchas that
+cost time, as they stood when `ferry-cri` first ran pods.
+[CHANGELOG.md](CHANGELOG.md) is what changed, and
 [CONTRIBUTING.md](CONTRIBUTING.md) how to report a bug or send a change.
 
 - **Control plane runs natively on macOS.** etcd, kube-apiserver,
@@ -673,10 +721,14 @@ releases, [CHANGELOG.md](CHANGELOG.md) what changed, and
 ## Why this can work
 
 Nothing in the control plane touches the kernel. It is a database and three
-programs that watch it. Only the kubelet, kube-proxy, and the workloads need
-Linux, and Apple's Containerization framework supplies Linux.
+programs that watch it, so it runs natively on macOS. A native process is
+cheaper to start and to keep idle than the same process in a Linux VM, and its
+writes can reach the SSD, which etcd in Docker's VM cannot ask for. Only the workloads need Linux, and Apple's Virtualization framework
+supplies it without a VM you have to size: a machine for a node whose pods
+share its kernel, or a VM per pod.
 
-Its `SandboxContext` gRPC API already models what a pod needs: multiple
+For the second, Apple's Containerization framework does most of the work. Its
+`SandboxContext` gRPC API already models what a pod needs: multiple
 containers per VM (`CreateProcessRequest.containerID`,
 `ContainerStatisticsRequest.container_ids`, *"Empty = all containers"*),
 arbitrary mounts, in-guest network configuration, and cgroups v2 via `vminitd`.
