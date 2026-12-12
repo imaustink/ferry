@@ -1980,6 +1980,16 @@ cmd_up() {
   # A server can be started again from FERRY_HOME alone; a worker cannot.
   echo server > "$FERRY_HOME/role"
   ferry_config_migrate
+  # A new cluster writes down what it is made with, before it has etcd data.
+  # Otherwise the next command finds etcd data and no setting, takes it for a
+  # cluster from before ferry-shared was the default, and writes none
+  # (ferry_config_keep_old_defaults). machines as it is in effect here: on
+  # where there is a node image, off where there is none.
+  if [ ! -d "$FERRY_HOME/etcd" ]; then
+    [ -n "$(ferry_config_get machines)" ] \
+      || ferry_config_set machines "$(machines_enabled && echo true || echo false)"
+    [ -n "$(ferry_config_get defaultRuntime)" ] || ferry_config_set defaultRuntime ferry-shared
+  fi
   [ -n "$want_durability" ] && ferry_config_set durability "$want_durability"
 
   # --mac-image: bake this Mac's golden macOS image now if none is cached, before
