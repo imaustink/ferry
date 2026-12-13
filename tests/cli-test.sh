@@ -327,7 +327,7 @@ FERRY_CONFIG="$cfg_scratch/config.yaml"
 DURABILITY_MARKER="$cfg_scratch/durability"; MACHINES_MARKER="$cfg_scratch/machines-enabled"
 unset FERRY_DURABILITY
 eval "$(grep '^FERRY_CONFIG_API=' "$repo/ferry")"
-for fn in ferry_config_get ferry_config_set ferry_config_unset ferry_config_migrate \
+for fn in ferry_config_get ferry_config_set ferry_config_unset ferry_config_migrate ferry_config_lock ferry_config_unlock \
           durability_normalize ferry_durability machines_enabled; do
   eval "$(sed -n "/^$fn()/,/^}/p" "$repo/ferry")"
 done
@@ -468,12 +468,23 @@ else
   is "  ferry-shared, the ci default" "$(wiz_value defaultRuntime)" ferry-shared
   is "  process-crash, the ci default" "$(wiz_value durability)" process-crash
 
-  out="$(wizard "$wiz/with" "choice: " "3" "Run machines as well" "" "from a script if it were lost?" "")"
+  out="$(wizard "$wiz/with" "choice: " "3" "Run machines as well" "" \
+    "Where should a pod that names no RuntimeClass run?" "" "from a script if it were lost?" "")"
   lacks "node, taking every default" "$out" "EXPECT-TIMEOUT"
-  is "  machines off, the node default" "$(wiz_value machines)" false
+  is "  machines on, the node default" "$(wiz_value machines)" true
+  is "  ferry-shared, the node default" "$(wiz_value defaultRuntime)" ferry-shared
+  is "  power-loss, the node default" "$(wiz_value durability)" power-loss
+
+  out="$(wizard "$wiz/with" "choice: " "1" "Run machines as well" "" \
+    "Where should a pod that names no RuntimeClass run?" "" "from a script if it were lost?" "")"
+  lacks "dev, taking every default" "$out" "EXPECT-TIMEOUT"
+  is "  machines on, the dev default" "$(wiz_value machines)" true
+  is "  ferry-shared, the dev default" "$(wiz_value defaultRuntime)" ferry-shared
+
+  out="$(wizard "$wiz/with" "choice: " "1" "Run machines as well" "n" "from a script if it were lost?" "")"
+  lacks "dev with machines turned down" "$out" "EXPECT-TIMEOUT"
   lacks "  so the runtime is not asked about" "$out" "Where should a pod"
   is "  and is ferry-vm" "$(wiz_value defaultRuntime)" ferry-vm
-  is "  power-loss, the node default" "$(wiz_value durability)" power-loss
 
   out="$(wizard "$wiz/with" "choice: " "production" "one of 1-3" "dev" \
     "Run machines as well" "y" "Where should a pod that names no RuntimeClass run?" "none" \
@@ -497,7 +508,129 @@ else
     FERRY_NODE_IMAGE="$wiz/with/node-image/oci" "$wiz/with/ferry" init --purpose ci --yes </dev/null >/dev/null 2>&1
   is "--purpose ci --yes with mode 2 built turns machines on" "$(wiz_value machines)" true
   is "  and defaults to ferry-shared" "$(wiz_value defaultRuntime)" ferry-shared
+
+  # No file at all: a new cluster gets machines and ferry-shared; one that
+  # already exists keeps what it was made with, written into its file.
+  nofile() { # root home -> runs 'ferry config get' for both keys, prints "machines runtime"
+    printf '%s %s' \
+      "$(env FERRY_HOME="$2" FERRY_RUN="$wiz/run" FERRY_PROFILE=wiztest FERRY_PROFILES="$wiz/profiles" \
+           FERRY_NODE_IMAGE="$1/node-image/oci" "$1/ferry" config get machines 2>/dev/null)" \
+      "$(env FERRY_HOME="$2" FERRY_RUN="$wiz/run" FERRY_PROFILE=wiztest FERRY_PROFILES="$wiz/profiles" \
+           FERRY_NODE_IMAGE="$1/node-image/oci" "$1/ferry" config get defaultRuntime 2>/dev/null)"
+  }
+  rm -rf "$wiz/home"; mkdir -p "$wiz/home"
+  is "a new cluster with mode 2 built: machines and ferry-shared" "$(nofile "$wiz/with" "$wiz/home")" "true ferry-shared"
+  if [ ! -e "$wiz/home/config.yaml" ]; then ok "  and nothing is written for it"; else bad "  and nothing is written for it"; fi
+  is "a new cluster without mode 2 built: no machines, ferry-shared waiting" "$(nofile "$wiz/without" "$wiz/home")" "false ferry-shared"
+  mkdir -p "$wiz/home/etcd"
+  is "a cluster that already exists keeps machines off and none" "$(nofile "$wiz/with" "$wiz/home")" "false none"
+  cfg="$(cat "$wiz/home/config.yaml" 2>/dev/null)"
+  contains "  written into its file" "$cfg" "defaultRuntime: none"
+  contains "  which says where it came from" "$(head -1 "$wiz/home/config.yaml")" "Kept from an earlier ferry"
+  env FERRY_HOME="$wiz/home" FERRY_RUN="$wiz/run" FERRY_PROFILE=wiztest FERRY_PROFILES="$wiz/profiles" \
+    FERRY_NODE_IMAGE="$wiz/with/node-image/oci" "$wiz/with/ferry" init --purpose dev --yes </dev/null >/dev/null 2>&1
+  is "  and ferry init still runs on it, unforced" "$?" 0
+  is "  choosing ferry-shared" "$(wiz_value defaultRuntime)" ferry-shared
+  rm -rf "$wiz/home"; mkdir -p "$wiz/home/etcd"; : > "$wiz/home/machines-enabled"
+  is "an existing cluster with the old machines marker keeps them on" "$(nofile "$wiz/with" "$wiz/home")" "true none"
+  rm -rf "$wiz/home"; mkdir -p "$wiz/home/etcd"
+  printf 'apiVersion: ferry.dev/v1alpha1\nkind: FerryConfig\ndurability: power-loss\ndefaultRuntime: ferry-vm\n' > "$wiz/home/config.yaml"
+  is "an existing cluster's own choices are kept, and only gaps filled" "$(nofile "$wiz/with" "$wiz/home")" "false ferry-vm"
+  env FERRY_HOME="$wiz/home" FERRY_RUN="$wiz/run" FERRY_PROFILE=wiztest FERRY_PROFILES="$wiz/profiles" \
+    FERRY_NODE_IMAGE="$wiz/with/node-image/oci" "$wiz/with/ferry" init --purpose dev --yes </dev/null >/dev/null 2>&1
+  is "  and ferry init will not overwrite a file somebody wrote" "$?" 1
+  rm -rf "$wiz/home"; mkdir -p "$wiz/home"; echo worker > "$wiz/home/role"
+  is "a joined Mac runs no machines" "$(nofile "$wiz/with" "$wiz/home")" "false ferry-shared"
 fi
+echo
+
+# --- a new cluster against one from an earlier ferry -------------------------
+#
+# The steps of 'ferry up' and 'ferry down --purge' that decide which a cluster
+# is, run as they run there, with every other command through the real CLI.
+printf '\033[1m%s\033[0m\n' "a new cluster gets the new defaults, an old one keeps its own"
+nd="$sandbox/newdefaults"
+for kind in with without; do
+  mkdir -p "$nd/$kind/lib" "$nd/$kind/bin"
+  cp "$repo/ferry" "$nd/$kind/ferry"; cp "$repo"/lib/*.sh "$nd/$kind/lib/"
+done
+for b in ferry-machined ferry-node; do printf '#!/bin/sh\n' > "$nd/with/bin/$b"; chmod +x "$nd/with/bin/$b"; done
+mkdir -p "$nd/with/node-image/oci"
+ndf() { # root ferry-args...
+  local root="$1"; shift
+  env FERRY_HOME="$nd/home" FERRY_RUN="$nd/run" FERRY_PROFILE=ndtest FERRY_PROFILES="$nd/profiles" \
+    FERRY_NODE_IMAGE="$root/node-image/oci" "$root/ferry" "$@" </dev/null 2>&1
+}
+both() { printf '%s %s' "$(ndf "$1" config get machines)" "$(ndf "$1" config get defaultRuntime)"; }
+# The functions 'ferry up' and 'ferry down --purge' call, in a subshell with
+# the same environment.
+ndfn() { # fn
+  ( export FERRY_HOME="$nd/home" FERRY_RUN="$nd/run" FERRY_PROFILE=ndtest FERRY_PROFILES="$nd/profiles"
+    FERRY_CONFIG="$nd/home/config.yaml" FERRY_CONFIG_API=ferry.dev/v1alpha1
+    FERRY_NEW_DEFAULTS_MARKER="$FERRY_HOME/new-defaults"
+    eval "$(grep '^FERRY_CONFIG_KEPT_' "$repo/ferry")"
+    for fn in ferry_config_get ferry_config_unset ferry_config_only_kept ferry_mark_new_cluster ferry_config_forget_kept; do
+      eval "$(sed -n "/^$fn()/,/^}/p" "$repo/ferry")"
+    done
+    "$1" )
+}
+# 'ferry up' on a checkout that has not built its node image yet, then the
+# image: INSTALL.md's from-source order.
+rm -rf "$nd/home"; mkdir -p "$nd/home"
+ndfn ferry_mark_new_cluster; mkdir -p "$nd/home/etcd"
+if [ ! -e "$nd/home/config.yaml" ]; then ok "'ferry up' writes no config file for a new cluster"
+else bad "'ferry up' writes no config file for a new cluster"; fi
+is "  which, with no node image yet, waits for machines" "$(both "$nd/without")" "false ferry-shared"
+is "  and has them once the node image is built" "$(both "$nd/with")" "true ferry-shared"
+if [ ! -e "$nd/home/config.yaml" ]; then ok "  and still nothing is written for it"
+else bad "  and still nothing is written for it"; fi
+ndf "$nd/with" init --purpose ci --yes >/dev/null
+is "  so 'ferry init' after 'ferry up' runs unforced" "$?" 0
+
+# An upgraded cluster, then 'down --purge', then a new one.
+rm -rf "$nd/home"; mkdir -p "$nd/home/etcd"
+is "a cluster from an earlier ferry keeps machines off and none" "$(both "$nd/with")" "false none"
+ndfn ferry_config_forget_kept >/dev/null; rm -rf "$nd/home/etcd"
+if [ ! -e "$nd/home/config.yaml" ]; then ok "  and '--purge' takes the file kept for it"
+else bad "  and '--purge' takes the file kept for it"; fi
+ndfn ferry_mark_new_cluster; mkdir -p "$nd/home/etcd"
+is "  so the next 'ferry up' is a new cluster" "$(both "$nd/with")" "true ferry-shared"
+
+# The same in a file somebody wrote: their keys stay, ferry's go.
+rm -rf "$nd/home"; mkdir -p "$nd/home/etcd"
+printf 'apiVersion: ferry.dev/v1alpha1\nkind: FerryConfig\ndurability: process-crash\n' > "$nd/home/config.yaml"
+is "an old cluster's own file gets the old defaults added" "$(both "$nd/with")" "false none"
+ndfn ferry_config_forget_kept >/dev/null; rm -rf "$nd/home/etcd"
+cfg="$(cat "$nd/home/config.yaml")"
+contains "  and '--purge' keeps what its owner wrote" "$cfg" "durability: process-crash"
+lacks "  but not machines" "$cfg" "machines:"
+lacks "  or defaultRuntime" "$cfg" "defaultRuntime:"
+
+# A kept file somebody then changes is theirs.
+rm -rf "$nd/home"; mkdir -p "$nd/home/etcd"
+both "$nd/with" >/dev/null
+ndf "$nd/with" config set defaultRuntime ferry-vm >/dev/null
+lacks "a kept file somebody sets a value in loses its first line" "$(head -1 "$nd/home/config.yaml")" "Kept from an earlier ferry"
+ndf "$nd/with" init --purpose ci --yes >/dev/null
+is "  so 'ferry init' will not overwrite it" "$?" 1
+ndfn ferry_config_forget_kept >/dev/null
+contains "  and '--purge' keeps their choice" "$(cat "$nd/home/config.yaml")" "defaultRuntime: ferry-vm"
+
+# A value that is not a runtime meant none before; it still does.
+rm -rf "$nd/home"; mkdir -p "$nd/home/etcd"
+printf 'apiVersion: ferry.dev/v1alpha1\nkind: FerryConfig\nmachines: false\ndefaultRuntime: ferry-kata\n' > "$nd/home/config.yaml"
+is "an old cluster's misspelled defaultRuntime stays none" "$(both "$nd/with")" "false none"
+
+# Another command holding the lock: this one waits briefly, then writes the
+# old defaults anyway, and leaves the other's lock alone. A lock left by a
+# command that died is taken over, and released.
+rm -rf "$nd/home"; mkdir -p "$nd/home/etcd" "$nd/home/config.yaml.lock"
+is "a held lock: the old defaults are still kept" "$(ndf "$nd/with" config get defaultRuntime)" none
+if [ -d "$nd/home/config.yaml.lock" ]; then ok "  and the holder's lock is left alone"
+else bad "  and the holder's lock is left alone"; fi
+rm -f "$nd/home/config.yaml"; touch -t 200001010000 "$nd/home/config.yaml.lock"
+is "a stale lock is taken over" "$(both "$nd/with")" "false none"
+if [ ! -e "$nd/home/config.yaml.lock" ]; then ok "  and released"; else bad "  and released"; fi
 echo
 
 # --- the default runtime, against a kubectl that records ------------------
@@ -511,10 +644,11 @@ stub="$sandbox/stub"; mkdir -p "$stub"
 kube_calls="$stub/calls"; kube_applied="$stub/applied"
 FERRY_CONFIG="$stub/config.yaml"; MACHINES_MARKER="$stub/machines-enabled"
 DURABILITY_MARKER="$stub/durability"
+FERRY_RUN="$stub/run"; MACHINES_NOT_UP_MARKER="$FERRY_RUN/machines-not-up"
 eval "$(grep '^FERRY_CONFIG_API=' "$repo/ferry")"
 for fn in ferry_config_get ferry_config_set durability_normalize ferry_durability machines_enabled \
           ferry_default_runtime ferry_default_runtime_effective ferry_apply_default_runtime \
-          ferry_config_publish install_runtime_classes; do
+          ferry_config_publish install_runtime_classes machines_not_up start_provisioner; do
   eval "$(sed -n "/^$fn()/,/^}/p" "$repo/ferry")"
 done
 warn() { echo "WARN $*"; }
@@ -561,6 +695,27 @@ contains "  and the machines" "$calls" "$machine_untaint"
 contains "  and the NodePool" "$calls" "$pool_clear"
 lacks "  and warns about nothing" "$out" "WARN"
 
+# Machines on but not up this run: the Mac must not stay tainted, or every pod
+# that names no RuntimeClass stays Pending with nothing to run it.
+with_default ferry-shared true >/dev/null; : > "$kube_calls"; : > "$kube_applied"
+out="$(machines_not_up)"; calls="$(cat "$kube_calls")"
+contains "machines that did not start take the Macs' taint off" "$calls" "$mac_untaint"
+lacks "  and do not taint them" "$calls" "$mac_taint"
+contains "  publish none, so ferry-machined does not taint them again" "$(cat "$kube_applied")" 'defaultRuntime: "none"'
+contains "  and say pods run on the Mac until machines are up" "$out" "WARN machines are not up"
+lacks "  not that machines are off" "$out" "ferry machines enable"
+is "  ferry-shared counts as none for this run" "$(ferry_default_runtime_effective)" none
+is "  and nothing is written to the config file" "$(ferry_config_get defaultRuntime) $(ferry_config_get machines)" "ferry-shared true"
+rm -f "$MACHINES_NOT_UP_MARKER"; is "  and it is ferry-shared again once that clears" "$(ferry_default_runtime_effective)" ferry-shared
+
+# No provisioner means no machine is ever made for those pods either.
+here="$stub"; with_default ferry-shared true >/dev/null; : > "$kube_calls"
+out="$(start_provisioner)"; calls="$(cat "$kube_calls")"
+contains "no ferry-karpenter: the Macs' taint comes off" "$calls" "$mac_untaint"
+lacks "  and stays off" "$calls" "$mac_taint"
+is "  and ferry-shared counts as none" "$(ferry_default_runtime_effective)" none
+rm -f "$MACHINES_NOT_UP_MARKER"; unset here
+
 stub_nodepool=0; with_default ferry-vm true >/dev/null
 lacks "no NodePool (machines never enabled): nothing is patched" "$(cat "$kube_calls")" "patch nodepool"
 stub_nodepool=1
@@ -570,7 +725,7 @@ FERRY_DEFAULT_RUNTIME=ferry-shared
 is "FERRY_DEFAULT_RUNTIME overrides the file for one run" "$(ferry_default_runtime)" ferry-shared
 unset FERRY_DEFAULT_RUNTIME
 printf 'defaultRuntime: ferry-kata\n' > "$FERRY_CONFIG"
-is "a value that is not a runtime is no default" "$(ferry_default_runtime)" none
+is "a value that is not a runtime falls back to the default" "$(ferry_default_runtime)" ferry-shared
 
 # The copy in the cluster.
 publish() { # config... -> the ConfigMap applied
@@ -604,7 +759,7 @@ contains "  alongside ferry-shared" "$rc" "name: ferry-shared"
 pod_overhead_mib=226; : > "$kube_applied"; install_runtime_classes
 contains "a checkout on an older kernel charges what its pod VMs cost" "$(cat "$kube_applied")" "podFixed: {memory: 226Mi}"
 unset -f kube warn
-unset FERRY_CONFIG MACHINES_MARKER DURABILITY_MARKER here pod_overhead_mib
+unset FERRY_CONFIG MACHINES_MARKER DURABILITY_MARKER here pod_overhead_mib FERRY_RUN MACHINES_NOT_UP_MARKER
 echo
 
 # --- small helpers -----------------------------------------------------------

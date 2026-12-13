@@ -1,12 +1,14 @@
 # Machines: the second mode
 
-**Status: built through milestone 6, and shipped off by default.** A `Machine`
+**Status: built through milestone 6, and the default for new clusters.** A `Machine`
 becomes a Ready node, and `kubectl delete` takes it away again. A pod that does
 not fit causes a machine that fits it, and the machine gives the memory back
 when it is done. Pods reach each other across both modes at the addresses
 Kubernetes knows them by. Those are [milestones](#milestones) 1, 1b, 2, 3, 4, 5
 and 6 below. GPU into machines (7) is not built. An installed ferry carries all
-of it; `ferry machines enable` turns it on. See [INSTALL.md](INSTALL.md).
+of it. A new cluster runs machines and sends a pod that names no RuntimeClass
+to one (`defaultRuntime: ferry-shared`). A cluster made before that keeps
+machines off until `ferry machines enable`. See [INSTALL.md](INSTALL.md).
 
 This document was written before any of it existed. It is kept as the design it
 argued for, with each milestone marked as it landed, and corrected where
@@ -610,8 +612,10 @@ reason.
 
 The cost is the `nodeSelector` spelling. A pod that picks `shared` by selector
 alone has no toleration for a `ferry-vm` default's taint and stays Pending. It
-needs `runtimeClassName: ferry-shared`. The default is `none` for every existing
-cluster, so nothing moves until someone chooses one, and `ferry init` asks.
+needs `runtimeClassName: ferry-shared`. A new cluster's default is
+`ferry-shared`, once provisioning made a machine something nobody has to size.
+Every cluster made before that keeps `none`, written into its config file, so
+nothing moves until someone chooses. `ferry init` asks.
 
 ## Milestones
 

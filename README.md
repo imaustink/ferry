@@ -23,6 +23,11 @@ On the same Mac, against kind and minikube on the same Kubernetes
 | memory you size before the first pod | **none** | Docker's VM | Docker's VM |
 | etcd writes survive power loss | **yes** | no | no |
 
+These ferry figures were measured with machines off, pods as VMs of their own.
+A new cluster now runs machines by default, which adds ferry-machined,
+ferry-node and Karpenter: the `mode 2` column [below](#how-it-compares) is
+closer to that, and these will be re-measured.
+
 Speed is half the point. The other half is a cluster you can keep: writes are
 durable by default, the control plane upgrades in place without dropping a
 request, NetworkPolicy is enforced, and more than one Mac can join one cluster.
@@ -45,9 +50,10 @@ ferry as its cloud provider, to fit the pods waiting for them, and taken away
 when they are empty ([docs/MACHINES.md](docs/MACHINES.md)). Pod VMs are lazily
 backed: 128 of them configured with 512 MiB each used 1.6 GiB of the Mac.
 
-A new cluster starts with machines off, so pods run as `ferry-vm` until
-`ferry machines enable` or a `ferry init` that turns them on. The docs call
-the two *mode 2* (machines) and *mode 1* (a VM per pod).
+A pod that names no RuntimeClass runs as `ferry-shared`, and isolation is
+`runtimeClassName: ferry-vm` away. A cluster made before `ferry-shared` became
+the default keeps what it had. The docs call the two *mode 2* (machines) and
+*mode 1* (a VM per pod).
 
 ## Quick start
 
@@ -63,8 +69,10 @@ curl http://localhost                               # served by one of the three
 ferry down                                          # stop it; 'ferry up' brings it back
 ```
 
-`ferry up` merges its credentials into `~/.kube/config`, so `kubectl` works the
-moment it returns. It switches your current context only when that loses
+The first pod waits while a machine is made for it, a matter of seconds
+(a machine is Ready in about 16), and the pods after it start in under a
+second. `ferry up` merges its credentials into `~/.kube/config`, so `kubectl`
+works the moment it returns. It switches your current context only when that loses
 nothing: when there is none, or it is another ferry cluster's.
 
 ### Coming from kind or minikube
@@ -104,9 +112,10 @@ Adding a second Mac is one line from the first Mac's `ferry token create`:
 curl -sfL https://get.ferry.kurpuis.com | FERRY_URL=mac1.local:6443 FERRY_TOKEN=F10… sh -
 ```
 
-A release also carries **mode 2**, where the node is the VM and pods share its
-kernel ([docs/MACHINES.md](docs/MACHINES.md)). It is off until
-`ferry machines enable`.
+A release carries both ways of running a pod. By default a pod runs on a
+machine, a Linux node VM whose pods share its kernel
+([docs/MACHINES.md](docs/MACHINES.md)), and a pod that asks for `ferry-vm`
+gets a VM of its own.
 
 Not sure which setup you want? `ferry init` asks what the cluster is for and
 writes the answers to a config file that `ferry config` explains and every
@@ -126,13 +135,13 @@ Details, the environment variables, and how to uninstall are in
 
 ```sh
 kubectl run demo --image=ghcr.io/linuxcontainers/alpine:3.20 --restart=Never \
-  --command -- /bin/sh -c "echo hello from a VM; sleep 3600"
+  --command -- /bin/sh -c "echo hello from ferry; sleep 3600"
 
 kubectl get pods -o wide          # each pod has its own routable address
 kubectl logs demo
 ping "$(kubectl get pod demo -o jsonpath='{.status.podIP}')"
 
-# Services route inside the pods, using kube-proxy's own rules
+# Services, routed with kube-proxy's own rules
 kubectl run web --image=busybox --restart=Never \
   --command -- sh -c "echo hi from a Service > /tmp/index.html; httpd -f -p 8080 -h /tmp"
 kubectl expose pod web --port 80 --target-port 8080
@@ -143,8 +152,8 @@ ferry status
 ferry down
 ```
 
-With machines on (`ferry machines enable`), a pod chooses between its own VM
-and a container on a shared kernel with `runtimeClassName`:
+A pod chooses between a container on a shared kernel, the default, and its
+own VM with `runtimeClassName`:
 
 ```sh
 kubectl run isolated --image=busybox --restart=Never \
@@ -709,7 +718,7 @@ cost time, as they stood when `ferry-cri` first ran pods.
   their real addresses, so one `Deployment` can span the Mac node and a
   machine. The Mac node and its machines are counted against one memory
   ledger, so the scheduler is not promised more of the Mac than it has.
-  Machines are off until `ferry machines enable`. Built through milestone 6;
+  Machines are the default for a new cluster. Built through milestone 6;
   GPU into machines is not built. See [docs/MACHINES.md](docs/MACHINES.md).
 - **ferry installs in one line.** `curl -sfL https://get.ferry.kurpuis.com |
   sh -` downloads a release, verifies it, puts `ferry` and a matching `kubectl`

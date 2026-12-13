@@ -450,24 +450,27 @@ FERRY_INSTALL_URL="${FERRY_INSTALL_URL:-https://get.ferry.kurpuis.com}"
 # The second mode, where the node is the VM and pods inside it are ordinary
 # Linux containers sharing its kernel. See docs/MACHINES.md.
 #
-# Off unless asked for. Mode 2 is complete through milestone 3 -- a Machine
-# becomes a node and pods on two machines reach each other -- but provisioning,
-# consolidation and mixed-cluster scheduling are not built, so what it does
-# today is turn `kubectl apply -f machine.yaml` into a node. Starting two more
-# daemons and holding a vmnet network on every cluster, including the ones that
-# will never declare a Machine, is not a fair default for that.
+# On by default wherever this ferry has a node image to make them from. It was
+# off until provisioning existed: a Machine declared by hand has to be sized,
+# and "nothing to size up front" is what ferry is for. Karpenter now makes a
+# machine shaped to the pods waiting for it and takes it away when it is
+# empty, so machines cost nothing until a pod needs one, and mode 2 is the
+# default (ferry_default_runtime). A joined Mac never runs machines -- they are
+# the cluster's first Mac's -- so it is never on there.
 #
-# Remembered as `machines: true` in the config file, so the choice outlives a
-# restart: 'ferry up' and the login agent bring machines back for a cluster
-# that had them. It used to be a marker file, which is still read for a
-# cluster that has not been migrated yet (ferry_config_migrate).
+# Remembered as `machines: true|false` in the config file, so the choice
+# outlives a restart. A cluster made before this was the default has its old
+# answer written there (ferry_config_keep_old_defaults), so upgrading ferry
+# does not turn machines on under it. It used to be a marker file, which is
+# still read for a cluster that has not been migrated yet (ferry_config_migrate).
 MACHINES_MARKER="$FERRY_HOME/machines-enabled"
 machines_enabled() {
   case "$(ferry_config_get machines)" in
     true) return 0 ;;
     false) return 1 ;;
   esac
-  [ -f "$MACHINES_MARKER" ]
+  [ -f "$MACHINES_MARKER" ] && return 0
+  [ "$(cat "$FERRY_HOME/role" 2>/dev/null)" != worker ] && machines_available
 }
 
 # How hard this cluster tries not to lose a write, named for what it survives.
@@ -539,13 +542,14 @@ machine_disk_sync() {
   esac
 }
 
-# Where a pod that names no RuntimeClass lands: ferry-vm (a VM of its own),
-# ferry-shared (a container on a machine), or none -- wherever it fits, which
-# is what every cluster did before this and is still the default. See
-# ferry-machined/defaultruntime.go for how it is enforced, and why by taints.
+# Where a pod that names no RuntimeClass lands: ferry-shared (a container on a
+# machine), the default; ferry-vm (a VM of its own); or none -- wherever it
+# fits. A cluster made when none was the default keeps it, written into its
+# file by ferry_config_keep_old_defaults. See ferry-machined/defaultruntime.go
+# for how it is enforced, and why by taints.
 ferry_default_runtime() {
   local v="${FERRY_DEFAULT_RUNTIME:-$(ferry_config_get defaultRuntime)}"
-  case "$v" in ferry-vm|ferry-shared) echo "$v" ;; *) echo none ;; esac
+  case "$v" in ferry-vm|ferry-shared|none) echo "$v" ;; *) echo ferry-shared ;; esac
 }
 # Whether 'ferry up' merges the admin credentials into ~/.kube/config, as
 # 'kind create cluster' does, so kubectl works with no export. 1 or 0.
@@ -554,10 +558,149 @@ ferry_merge_kubeconfig() {
   case "$v" in 0|false|no) echo 0 ;; *) echo 1 ;; esac
 }
 # What can actually be honoured. A ferry-shared default with no machines would
-# taint every node that can run a pod, so it is none until machines run.
+# taint every node that can run a pod, so it is none until machines run -- and
+# also while machines are on but did not come up this run (machines_not_up).
 ferry_default_runtime_effective() {
   local want; want="$(ferry_default_runtime)"
-  if [ "$want" = ferry-shared ] && ! machines_enabled; then echo none; else echo "$want"; fi
+  if [ "$want" = ferry-shared ] && { ! machines_enabled || [ -f "$MACHINES_NOT_UP_MARKER" ]; }; then
+    echo none
+  else echo "$want"; fi
+}
+
+# Machines are on, but did not come up this run: start_machines failed, or
+# there is no provisioner to make a machine for a pod. A ferry-shared default
+# would leave the Mac tainted and every pod that names no RuntimeClass Pending,
+# so until they do, it counts as none. Kept in FERRY_RUN, not the config file:
+# it is about this run, and the next 'ferry up' (or a start_machines that
+# succeeds) clears it and puts the taint back. The ConfigMap goes first, since
+# ferry-machined, if it is running, re-taints from it.
+MACHINES_NOT_UP_MARKER="$FERRY_RUN/machines-not-up"
+machines_not_up() {
+  mkdir -p "$FERRY_RUN" 2>/dev/null
+  : > "$MACHINES_NOT_UP_MARKER" 2>/dev/null
+  ferry_config_publish
+  ferry_apply_default_runtime
+}
+
+# A cluster that already exists keeps the machines and default runtime it was
+# made with, when those defaults were off and none. Written into its config
+# file, once, so 'ferry config' shows it and 'ferry config set defaultRuntime
+# ferry-shared' is the way across. A cluster exists while it has etcd data;
+# '--purge' deletes that, and what this wrote with it (ferry_config_forget_kept),
+# so the next 'ferry up' is a new cluster and gets the new defaults. Run on
+# every command, before anything reads either setting: 'ferry status' on an
+# upgraded install must not report machines a cluster that is still running
+# does not have.
+#
+# A cluster this ferry made is told apart by FERRY_NEW_DEFAULTS_MARKER, which
+# its first 'ferry up' leaves before there is etcd data (ferry_mark_new_cluster).
+# Nothing goes into its config file for it: machines off only because the node
+# image is not built yet is not a choice, and a checkout that runs 'ferry
+# node-image' after its first 'ferry up' should get them.
+#
+# A defaultRuntime that is not a runtime counts as missing: before, it meant
+# none, and the new fallback would move that cluster's pods.
+#
+# Each value this writes carries FERRY_CONFIG_KEPT_NOTE, so '--purge' can take
+# exactly those back out of a file somebody wrote. A file this makes from
+# nothing says so on its first line, so 'ferry init' can tell it from a
+# configuration somebody chose (ferry_config_only_kept), and '--purge' removes it.
+FERRY_CONFIG_KEPT_LINE="# Kept from an earlier ferry: this cluster's machines and defaultRuntime."
+FERRY_CONFIG_KEPT_NOTE="# kept from an earlier ferry"
+FERRY_NEW_DEFAULTS_MARKER="$FERRY_HOME/new-defaults"
+ferry_config_keep_old_defaults() {
+  [ -d "$FERRY_HOME/etcd" ] || return 0
+  [ -f "$FERRY_NEW_DEFAULTS_MARKER" ] && return 0
+  ferry_config_has_old_defaults && return 0
+  # Written even when the lock cannot be had: a cluster that went on without
+  # its old defaults would start machines under it, which is worse than the
+  # lost update the lock is there to prevent.
+  local locked=""; ferry_config_lock && locked=1
+  # Again under the lock: another command may have filled it meanwhile.
+  if ! ferry_config_has_old_defaults; then
+    if [ ! -f "$FERRY_CONFIG" ]; then
+      mkdir -p "$(dirname "$FERRY_CONFIG")" 2>/dev/null
+      printf '%s\napiVersion: %s\nkind: FerryConfig\n' "$FERRY_CONFIG_KEPT_LINE" "$FERRY_CONFIG_API" \
+        > "$FERRY_CONFIG.tmp.$$" 2>/dev/null && mv "$FERRY_CONFIG.tmp.$$" "$FERRY_CONFIG"
+    fi
+    if [ -f "$FERRY_CONFIG" ]; then
+      if [ -z "$(ferry_config_get machines)" ]; then
+        if [ -f "$MACHINES_MARKER" ]; then ferry_config_set machines "true  $FERRY_CONFIG_KEPT_NOTE"
+        else ferry_config_set machines "false  $FERRY_CONFIG_KEPT_NOTE"; fi
+      fi
+      ferry_config_check defaultRuntime "$(ferry_config_get defaultRuntime)" >/dev/null 2>&1 \
+        || ferry_config_set defaultRuntime "none  $FERRY_CONFIG_KEPT_NOTE"
+    fi
+  fi
+  [ -n "$locked" ] && ferry_config_unlock
+  return 0
+}
+# Whether the file already says both: machines, and a defaultRuntime that is
+# a runtime.
+ferry_config_has_old_defaults() {
+  [ -n "$(ferry_config_get machines)" ] \
+    && ferry_config_check defaultRuntime "$(ferry_config_get defaultRuntime)" >/dev/null 2>&1
+}
+# Left by 'ferry up' for a cluster it is about to make, before etcd has data,
+# so the next command does not take it for one from an earlier ferry. It is
+# the cluster's, like its etcd data, and '--purge' takes it.
+ferry_mark_new_cluster() {
+  [ -d "$FERRY_HOME/etcd" ] || : > "$FERRY_NEW_DEFAULTS_MARKER"
+}
+# The config file's writers that run on their own -- the login agent's 'ferry
+# up' beside a 'ferry status' typed at the same moment -- each read, change and
+# rename the whole file, and the later rename would lose the earlier one's key.
+# A directory is the lock, since mkdir either makes it or fails. Waited for
+# briefly; one older than a minute belonged to a command that died holding it
+# and is taken over. Otherwise a failure, after about three seconds.
+ferry_config_lock() {
+  local lock="$FERRY_CONFIG.lock" i=0
+  mkdir -p "$(dirname "$FERRY_CONFIG")" 2>/dev/null
+  while ! mkdir "$lock" 2>/dev/null; do
+    if [ -n "$(find "$lock" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then
+      rmdir "$lock" 2>/dev/null; continue
+    fi
+    i=$((i + 1)); [ "$i" -le 30 ] || return 1
+    sleep 0.1
+  done
+}
+ferry_config_unlock() { rmdir "$FERRY_CONFIG.lock" 2>/dev/null; return 0; }
+# Whether the config file holds nothing but what ferry_config_keep_old_defaults
+# wrote into a file of its own making.
+ferry_config_only_kept() {
+  [ "$(head -1 "$FERRY_CONFIG" 2>/dev/null)" = "$FERRY_CONFIG_KEPT_LINE" ] || return 1
+  ! awk '/^[A-Za-z][A-Za-z0-9]*:/ { k = $0; sub(/:.*/, "", k)
+           if (k != "apiVersion" && k != "kind" && k != "machines" && k != "defaultRuntime") found = 1 }
+         END { exit !found }' "$FERRY_CONFIG"
+}
+# A setting somebody chose makes a kept file theirs: the first line that said
+# ferry made it goes, so 'ferry init' and '--purge' leave it alone.
+ferry_config_claim() {
+  if [ "$(head -1 "$FERRY_CONFIG" 2>/dev/null)" = "$FERRY_CONFIG_KEPT_LINE" ]; then
+    local tmp="$FERRY_CONFIG.tmp.$$"
+    tail -n +2 "$FERRY_CONFIG" > "$tmp" && mv "$tmp" "$FERRY_CONFIG"
+  fi
+  return 0
+}
+# What '--purge' takes with the cluster: a file ferry made only for it, or
+# the values ferry_config_keep_old_defaults wrote into somebody's file. What
+# they wrote themselves stays.
+ferry_config_forget_kept() {
+  rm -f "$FERRY_NEW_DEFAULTS_MARKER"
+  [ -f "$FERRY_CONFIG" ] || return 0
+  if ferry_config_only_kept; then
+    rm -f "$FERRY_CONFIG"
+    echo "  the config file kept for this cluster is gone; the next 'ferry up' is a new cluster"
+    return 0
+  fi
+  local key
+  for key in machines defaultRuntime; do
+    if grep -q "^$key: .*  $FERRY_CONFIG_KEPT_NOTE\$" "$FERRY_CONFIG"; then
+      ferry_config_unset "$key"
+      echo "  $key, kept from an earlier ferry, is gone from $FERRY_CONFIG"
+    fi
+  done
+  return 0
 }
 
 # Move what the marker files recorded into the config file, once, and remove
@@ -565,6 +708,10 @@ ferry_default_runtime_effective() {
 # not already have: a file someone wrote wins over a marker nobody remembers.
 ferry_config_migrate() {
   local v
+  { [ -f "$DURABILITY_MARKER" ] || [ -f "$MACHINES_MARKER" ]; } || return 0
+  # Under the lock ferry_config_keep_old_defaults takes, which reads the
+  # machines marker this removes. Not migrated this time if it is held.
+  ferry_config_lock || return 0
   if [ -f "$DURABILITY_MARKER" ]; then
     if [ -z "$(ferry_config_get durability)" ]; then
       v="$(durability_normalize "$(cat "$DURABILITY_MARKER" 2>/dev/null)")"
@@ -576,6 +723,7 @@ ferry_config_migrate() {
     [ -n "$(ferry_config_get machines)" ] || ferry_config_set machines true
     rm -f "$MACHINES_MARKER"
   fi
+  ferry_config_unlock
   return 0
 }
 # Where the node image lives in a checkout and in a release. 'ferry node-image'
@@ -1933,6 +2081,8 @@ cmd_up() {
 
   mkdir -p "$FERRY_HOME" "$FERRY_RUN"/{kubelet,pki,podlogs,containerlogs,volume-plugins,logs}
   rm -f "$FERRY_SOCK" "$FERRY_EXEC_SOCK" "$FERRY_STREAMER_SOCK" "$FERRY_PROXYD_SOCK" "$FERRY_GPUD_SOCK"
+  # A run that tries machines again; machines_not_up says so if they fail.
+  rm -f "$MACHINES_NOT_UP_MARKER"
   # This cluster is wanted again, so the login agent should treat its next
   # disappearance as a failure rather than as an intention.
   clear_stopped
@@ -1940,6 +2090,7 @@ cmd_up() {
   # A server can be started again from FERRY_HOME alone; a worker cannot.
   echo server > "$FERRY_HOME/role"
   ferry_config_migrate
+  ferry_mark_new_cluster
   [ -n "$want_durability" ] && ferry_config_set durability "$want_durability"
 
   # --mac-image: bake this Mac's golden macOS image now if none is cached, before
@@ -2154,8 +2305,8 @@ EOF
   # ferry-machined reads the Node list to work out each machine's pod CIDR.
   if machines_enabled; then
     if ! start_machines; then
-      warn "machines did not start; mode 1 is unaffected"
-      echo "      ferry machines status"
+      warn "machines did not start"
+      machines_not_up
     fi
   fi
 
@@ -2546,8 +2697,13 @@ ferry_apply_default_runtime() {
   local want effective
   want="$(ferry_default_runtime)"; effective="$(ferry_default_runtime_effective)"
   if [ "$want" != "$effective" ]; then
-    warn "defaultRuntime ferry-shared needs machines; pods that name nothing stay on the Mac"
-    echo "      ferry machines enable     to turn them on"
+    if machines_enabled; then
+      warn "machines are not up; pods that name no RuntimeClass run on the Mac until they are"
+      echo "      ferry machines status     to see why; the next 'ferry up' tries again"
+    else
+      warn "defaultRuntime ferry-shared needs machines; pods that name nothing stay on the Mac"
+      echo "      ferry machines enable     to turn them on"
+    fi
   fi
   local mac_taint="" machine_taint=""
   case "$effective" in
@@ -2575,6 +2731,7 @@ ferry_apply_default_runtime() {
 }
 
 start_machines() {
+  rm -f "$MACHINES_NOT_UP_MARKER"
   machines_ready || return 1
 
   # The CRD and the DNS objects live in etcd, so they go whenever etcd's data
@@ -2754,7 +2911,7 @@ machine_registry_count() {
 start_provisioner() {
   [ -x "$here/bin/ferry-karpenter" ] || {
     warn "ferry-karpenter not built; machines must be declared by hand"
-    return 0; }
+    machines_not_up; return 0; }
 
   # Karpenter's own CRDs, and the NodePool that points at ferry. Applied on
   # every start for the same reason the Machine CRD is: 'ferry down --purge'
@@ -2769,15 +2926,15 @@ start_provisioner() {
   local dir="$here/manifests/machines/karpenter"
   if [ -d "$dir/crds" ]; then
     kube apply -f "$dir/crds" >/dev/null 2>&1 \
-      || { warn "could not install Karpenter's CRDs; machines must be declared by hand"; return 0; }
+      || { warn "could not install Karpenter's CRDs; machines must be declared by hand"; machines_not_up; return 0; }
     # Established, not merely created: the API server needs a moment before it
     # will accept an object of a kind it has just learned.
     kube wait --for condition=established --timeout=60s \
       crd/nodepools.karpenter.sh crd/nodeclaims.karpenter.sh \
       crd/ferrynodeclasses.ferry.dev >/dev/null 2>&1 \
-      || { warn "Karpenter's CRDs did not establish; machines must be declared by hand"; return 0; }
+      || { warn "Karpenter's CRDs did not establish; machines must be declared by hand"; machines_not_up; return 0; }
     kube apply -f "$dir/default-nodepool.yaml" >/dev/null 2>&1 \
-      || { warn "could not install the default NodePool; machines must be declared by hand"; return 0; }
+      || { warn "could not install the default NodePool; machines must be declared by hand"; machines_not_up; return 0; }
     # macOS pods no longer use machines: ferry-cri runs a ferry-macos-vm pod as a
     # VM sandbox on this Mac's own node (docs/design/macos-cri-sandbox.md), so
     # there is no macOS NodePool. Delete the old macOS pools a prior ferry left.
@@ -2831,6 +2988,7 @@ start_provisioner() {
   else
     warn "ferry-karpenter did not start; machines must be declared by hand"
     tail -3 "$FERRY_RUN/logs/ferry-karpenter.log" 2>/dev/null | sed 's/^/      /'
+    machines_not_up
   fi
 }
 
@@ -6071,13 +6229,16 @@ cmd_down() {
     [ -n "${FERRY_HOME:-}" ] && [ "$FERRY_HOME" != "/" ] && [ "$FERRY_HOME" != "$HOME" ] \
       && rm -rf "${FERRY_HOME:?}/machined"
     # The marker that brought them up, on a cluster not yet migrated to a config
-    # file. It outlived the cluster it was set for, and the next 'ferry up' --
-    # of what was meant to be a new, mode 1 cluster -- started ferry-machined,
-    # ferry-node and the provisioner anyway, because nothing said it would.
+    # file. It outlived the cluster it was set for, and the next 'ferry up'
+    # started machines because of it, though nothing said it would. The next
+    # cluster follows its config file, or the default, instead.
     if [ -f "$MACHINES_MARKER" ]; then
       rm -f "$MACHINES_MARKER"
-      echo "  machines are off again; 'ferry machines enable' after the next 'ferry up'"
+      echo "  the old machines marker is gone; the next 'ferry up' follows the config file"
     fi
+    # What ferry wrote into the config file only to keep this cluster as it
+    # was goes with it, so the next 'ferry up' is a new cluster.
+    ferry_config_forget_kept
     ok "cluster data purged"
     kubeconfig_forget
     # The config file is the other kind of thing: not the cluster's data but
@@ -6155,10 +6316,10 @@ cmd_machines_enable() {
   if running ferry-machined; then
     warn "machines are already running"
   else
-    start_machines || return 1
+    start_machines || { machines_not_up; return 1; }
   fi
   ferry_config_migrate
-  ferry_config_set machines true
+  ferry_config_set machines true; ferry_config_claim
   # A ferry-shared default waits for machines; now there are some.
   ferry_config_publish
   ferry_apply_default_runtime
@@ -6191,7 +6352,7 @@ cmd_machines_disable() {
   # The setting first, so a crash between here and the kills does not leave a
   # cluster that restarts machines its operator just turned off.
   ferry_config_migrate
-  ferry_config_set machines false
+  ferry_config_set machines false; ferry_config_claim
   stop_machines
   # A ferry-shared default tainted the Macs so pods would go to machines; with
   # none left, that taint would leave nothing able to run a pod.
@@ -7013,7 +7174,7 @@ ferry_config_effective() { # key -> "value<TAB>source"
       [ "$want" != "$effective" ] && note="; ferry-shared waits for machines"
       if [ -n "${FERRY_DEFAULT_RUNTIME:-}" ]; then printf '%s\tFERRY_DEFAULT_RUNTIME, this run only%s\n' "$want" "$note"
       elif [ -n "$file_value" ]; then printf '%s\tfile%s\n' "$want" "$note"
-      else printf 'none\tdefault: wherever a pod fits\n'; fi ;;
+      else printf 'ferry-shared\tdefault%s\n' "$note"; fi ;;
     mergeKubeconfig)
       if [ -n "${FERRY_MERGE_KUBECONFIG:-}" ]; then printf '%s\tFERRY_MERGE_KUBECONFIG, this run only\n' "$( [ "$(ferry_merge_kubeconfig)" = 1 ] && echo true || echo false)"
       elif [ -n "$file_value" ]; then printf '%s\tfile\n' "$file_value"
@@ -7026,7 +7187,9 @@ ferry_config_effective() { # key -> "value<TAB>source"
       local on; machines_enabled && on=true || on=false
       if [ -n "$file_value" ]; then printf '%s\tfile\n' "$on"
       elif [ -f "$MACHINES_MARKER" ]; then printf '%s\tolder marker file; the next up moves it here\n' "$on"
-      else printf 'false\tdefault\n'; fi ;;
+      elif [ "$(cat "$FERRY_HOME/role" 2>/dev/null)" = worker ]; then printf 'false\tdefault: a joined Mac runs none\n'
+      elif [ "$on" = true ]; then printf 'true\tdefault\n'
+      else printf 'false\tdefault: this ferry has no node image to make them from\n'; fi ;;
     *)
       for pair in $FERRY_CONFIG_ENV; do [ "${pair%%=*}" = "$key" ] && var="${pair#*=}"; done
       local value
@@ -7075,6 +7238,7 @@ cmd_config() {
       fi
       ferry_config_migrate
       ferry_config_set "$key" "$value"
+      ferry_config_claim
       ok "$key: $value  ($FERRY_CONFIG)"
       ferry_config_takes_effect "$key" ;;
     unset)
@@ -7167,9 +7331,9 @@ durability: $2
 # Whether mode 2 runs: machines, Linux node VMs whose pods share a kernel.
 machines: $3
 
-# Where a pod that names no RuntimeClass runs: ferry-vm (a VM of its own),
-# ferry-shared (a container on a machine; needs machines), or none (wherever
-# it fits). A pod that names one -- runtimeClassName: ferry-vm or ferry-shared
+# Where a pod that names no RuntimeClass runs: ferry-shared (a container on a
+# machine; needs machines), ferry-vm (a VM of its own), or none (wherever it
+# fits). A pod that names one -- runtimeClassName: ferry-vm or ferry-shared
 # -- gets what it names either way. Applied as taints on the other kind of
 # node, so a pod that picks by nodeSelector alone needs the RuntimeClass.
 defaultRuntime: $4
@@ -7232,7 +7396,7 @@ cmd_init() {
     default_runtime="$(ferry_config_check defaultRuntime "$default_runtime")" \
       || { bad "--default-runtime: expected $(ferry_config_values defaultRuntime)"; return 2; }
   fi
-  if [ -f "$FERRY_CONFIG" ] && [ -z "$force" ]; then
+  if [ -f "$FERRY_CONFIG" ] && [ -z "$force" ] && ! ferry_config_only_kept; then
     bad "this cluster is already configured: $FERRY_CONFIG"
     echo "    'ferry config' shows it, 'ferry config set' changes one value,"
     echo "    'ferry init --force' starts again from the questions."
@@ -7267,9 +7431,9 @@ cmd_init() {
   # below when there is someone to ask.
   local want_machines want_durability want_runtime
   case "$purpose" in
-    dev)  want_machines=true;  want_durability=power-loss;    want_runtime=ferry-vm ;;
-    ci)   want_machines=true;  want_durability=process-crash; want_runtime=ferry-shared ;;
-    node) want_machines=false; want_durability=power-loss;    want_runtime=ferry-vm ;;
+    dev)  want_machines=true; want_durability=power-loss;    want_runtime=ferry-shared ;;
+    ci)   want_machines=true; want_durability=process-crash; want_runtime=ferry-shared ;;
+    node) want_machines=true; want_durability=power-loss;    want_runtime=ferry-shared ;;
   esac
   [ -n "$have_machines" ] || want_machines=false
 
@@ -7294,8 +7458,8 @@ cmd_init() {
   elif [ -z "$default_runtime" ]; then
     if [ "$interactive" = yes ]; then
       default_runtime="$(ferry_choose "Where should a pod that names no RuntimeClass run?" "$want_runtime" \
-        "ferry-vm|its own VM, with its own kernel: isolation (runtimeClassName: ferry-shared to opt out)" \
         "ferry-shared|a container on a machine: density and speed (runtimeClassName: ferry-vm to opt out)" \
+        "ferry-vm|its own VM, with its own kernel: isolation (runtimeClassName: ferry-shared to opt out)" \
         "none|wherever it fits, either kind -- what ferry did before this choice existed")"
     else
       default_runtime="$want_runtime"
@@ -7560,6 +7724,8 @@ if [ $# -ge 2 ]; then
       done ;;
   esac
 fi
+
+ferry_config_keep_old_defaults
 
 case "${1:-}" in
   doctor)     shift; cmd_doctor "$@" ;;

@@ -7,6 +7,35 @@ From v1.0.0, what may and may not change between releases is in
 
 ## Unreleased
 
+### Changed
+
+- **A new cluster runs pods on machines by default.** With no config file, or
+  any `ferry init` purpose, a cluster now has machines on (wherever the release
+  carries a node image) and `defaultRuntime: ferry-shared`. So a pod that names
+  no RuntimeClass is a container on a Linux node VM that Karpenter makes to fit
+  it, at about 14 MiB a pod rather than 133. `runtimeClassName: ferry-vm` still
+  gives a pod a VM of its own, and the image builder and the registry addon
+  still ask for one. The first pod waits while its machine is made. Before, a
+  cluster with no config had machines off and `defaultRuntime: none`, and
+  `dev` and `node` chose `ferry-vm`. If machines, or Karpenter, fail to start,
+  `ferry up` says so and takes the Mac's taint off for that run, so those pods
+  run on the Mac rather than staying Pending; the config file is not changed,
+  and the next `ferry up` tries machines again.
+- **An existing cluster keeps what it had.** A cluster that has etcd data, and
+  no `machines` or `defaultRuntime` in its config file, gets the old values
+  written there the first time this ferry runs: machines off (on, if it had
+  turned them on) and `none`. `ferry config` shows them, and
+  `ferry machines enable` with `ferry config set defaultRuntime ferry-shared`
+  moves it to the new default. A `defaultRuntime` that is not a runtime counts
+  as missing, since it meant `none` before. `ferry down --purge` takes back
+  what ferry wrote for the old cluster, so the next `ferry up` is a new
+  cluster; what you wrote in the file yourself stays.
+- **Breaks a COMPATIBILITY.md promise:** `FERRY_DEFAULT_RUNTIME`'s documented
+  default changes from `none` to `ferry-shared` when neither it nor the config
+  file says. docs/COMPATIBILITY.md promises a documented variable keeps its
+  default until a major release; an existing cluster is unaffected, because
+  its old `none` is written into its config file the first time this ferry runs.
+
 ### Security
 
 - **A pod can no longer mount any directory on the Mac.** Every mount reaches
