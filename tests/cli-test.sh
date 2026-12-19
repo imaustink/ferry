@@ -259,6 +259,24 @@ contains "and ferry build builds the registry" \
 contains "  in a step ferry build runs" "$(sed -n '/^cmd_build()/,/^}/p' "$repo/ferry")" 'ferry_build_steps ferry-cri go'
 echo
 
+printf '\033[1m%s\033[0m\n' "an image build leaves nothing in \$TMPDIR"
+# Every 'ferry image build' that loaded its image left a ferry-build.* directory
+# holding the image tarball: cmd_image_load's RETURN trap replaced the build's,
+# since bash keeps one for the whole shell. 61 GB of them on one Mac.
+uncleared="$(grep -n 'trap .* RETURN' "$repo/ferry" | grep -v 'trap - RETURN' || true)"
+if [ -z "$uncleared" ]; then ok "every RETURN trap clears itself"
+else bad "a RETURN trap outlives its function: $uncleared"; fi
+contains "a build loads its image in a subshell" \
+  "$(sed -n '/^cmd_image_build()/,/^}/p' "$repo/ferry")" '( cmd_image_load "$layout" )'
+# The same shape as cmd_image_build and cmd_image_load, run for real.
+left="$(bash -c '
+  load()  { local s; s="$(mktemp -d "$1/load.XXXX")";  trap "rm -rf '"'"'$s'"'"'; trap - RETURN" RETURN; :; }
+  build() { local s; s="$(mktemp -d "$1/build.XXXX")"; trap "rm -rf '"'"'$s'"'"'; trap - RETURN" RETURN; ( load "$1" ) || return 1; :; }
+  t="$(mktemp -d)"; build "$t"; ls "$t"; rm -rf "$t"')"
+if [ -z "$left" ]; then ok "  and that shape removes both directories"
+else bad "  that shape left: $left"; fi
+echo
+
 # --- NetworkPolicy on a kernel without nf_tables ------------------------------
 
 printf '\033[1m%s\033[0m\n' "NetworkPolicies are only called enforced where they can be"
