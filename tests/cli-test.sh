@@ -1346,5 +1346,90 @@ out="$(FERRY_BUILD_JOBS=1 TMPDIR="$steps" ferry_build_steps slow broken after 2>
 unset -f ferry_build_step
 echo
 
+# --- ferry image ls / rm ------------------------------------------------------
+
+printf '\033[1m%s\033[0m\n' "ferry image ls and rm cover every node, and rm fails closed"
+# Two nodes (as with `ferry node add`) answering from canned listings, a stub
+# ferry-registry that records what it is asked to remove, and a stub cluster.
+# Each case runs in a subshell, so ferry's own ok/bad do not replace these.
+img="$sandbox/image"; mkdir -p "$img/bin" "$img/registry"
+echo '{}' > "$img/registry/index.json"
+cat > "$img/bin/ferry-registry" <<'SH'
+#!/bin/sh
+# rm --store DIR NAME...: record and echo the names back as removed.
+shift 3; for n in "$@"; do echo "$n" >> "$FERRY_TEST_LOG"; echo "$n"; done
+SH
+chmod +x "$img/bin/ferry-registry"
+python3 -c 'import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$img/exec.sock"
+idA="sha256:aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111"
+idB="sha256:bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222"
+image_case() { # script...
+  (
+    eval "$(sed -n '/^ok()/p; /^bad()/p; /^warn()/p' "$repo/ferry")"
+    for fn in ferry_human_bytes ferry_cluster_images ferry_registry_store ferry_image_listing \
+              cmd_image_ls cmd_image_rm ferry_image_names_for ferry_reference_in ferry_normalize_ref; do
+      eval "$(sed -n "/^$fn()/,/^}/p" "$repo/ferry")"
+    done
+    C_G=; C_R=; C_Y=; C_0=
+    here="$img"; REGISTRY_DIR="$img/registry"; FERRY_EXEC_SOCK="$img/exec.sock"; FERRY_HOME="$img"
+    export FERRY_TEST_LOG="$img/log"; : > "$FERRY_TEST_LOG"
+    ferry_node_sockets() { echo node0; echo node1; }
+    ferry_cri_op() { # socket json
+      case "$2" in
+        *'"op":"images"'*)
+          if [ "$1" = node0 ]; then
+            printf '%s\t100\t1000\t1\t\tdocker.io/library/app:v1,docker.io/library/app:v2\n' "$idA"
+          else
+            printf '%s\t100\t2000\t0\tdefault/web\tdocker.io/library/app:v1\n' "$idA"
+            printf '%s\t50\t500\t0\t\tdocker.io/library/only:n1\n' "$idB"
+          fi ;;
+        *'"op":"rmimage"'*)
+          echo "rmimage $1 $2" >> "$FERRY_TEST_LOG"
+          case "$1:$2" in
+            node1:*bbbb*) printf 'removed\tdeleted docker.io/library/only:n1\nfreed\t500\n' ;;
+            *) printf 'error\tnot found: image\n' ;;
+          esac ;;
+      esac
+    }
+    ferry_cluster_images() { printf '%s\n' "${FERRY_TEST_REFS-docker.io/library/app:v2}"; }
+    eval "$*"
+  )
+}
+out="$(image_case cmd_image_ls 2>&1)"
+contains "ls shows an image only a second node has" "$out" "docker.io/library/only:n1"
+contains "with the users from that node" "$out" "default/web"
+contains "and sums its disk over the nodes" "$out" "3.0kB"
+contains "and says the footer is for every node" "$out" "2 images, 3.5kB unpacked across 2 nodes"
+is "ls -q gives each ID once" "$(image_case cmd_image_ls -q 2>&1)" "$(printf '%s\n%s' "$idA" "$idB")"
+
+out="$(image_case 'ferry_cluster_images() { return 1; }; cmd_image_rm only:n1; echo "rc=$?"; cat "$FERRY_TEST_LOG"' 2>&1)"
+contains "rm refuses when the API server cannot say what is used" "$out" "could not ask the API server"
+contains "  and exits 1" "$out" "rc=1"
+lacks "  without asking any node to remove anything" "$out" "rmimage"
+
+out="$(image_case 'cmd_image_rm aaaa1111; echo "rc=$?"; cat "$FERRY_TEST_LOG"' 2>&1)"
+contains "rm by ID prefix checks the cluster by the image's names" "$out" "referenced in the cluster as docker.io/library/app:v2"
+contains "  and exits 1" "$out" "rc=1"
+lacks "  without removing it from any node" "$out" "rmimage"
+
+out="$(image_case 'cmd_image_rm -f aaaa1111; echo "rc=$?"; cat "$FERRY_TEST_LOG"' 2>&1)"
+contains "rm -f by ID prefix skips the check" "$out" "rmimage node0"
+
+out="$(image_case 'cmd_image_rm bbbb2222; echo "rc=$?"; cat "$FERRY_TEST_LOG"' 2>&1)"
+contains "rm of an unreferenced image by ID removes it" "$out" "rmimage node1"
+contains "  and gives ferry-registry the names the node deleted" "$out" "removed docker.io/library/only:n1 from ferry-registry"
+lacks "  not the ID that was typed" "$(grep -v rmimage <<< "$out")" "bbbb2222"
+contains "  and succeeds" "$out" "rc=0"
+
+out="$(image_case 'cmd_image_rm app:v1; cat "$FERRY_TEST_LOG"' 2>&1)"
+lacks "rm of an unused name is not refused for another name of the same image" "$out" "referenced in the cluster"
+contains "  and goes to the nodes" "$out" "rmimage node0"
+
+out="$(image_case 'kubectl() { case "$*" in *replicasets*) printf "0\told:1\n2\tnew:1 init:1\n" ;; *) echo pod:1 ;; esac; }
+  eval "$(sed -n "/^ferry_cluster_images()/,/^}/p" "$repo/ferry")"; ferry_cluster_images' 2>&1)"
+is "the cluster's images count ReplicaSets that want pods, not old revisions" \
+  "$(printf '%s' "$out" | tr '\n' ' ')" "init:1 new:1 pod:1"
+echo
+
 printf '\033[1m%s\033[0m\n' "$pass passed$([ "$fail" -gt 0 ] && echo ", $fail failed")"
 [ "$fail" -eq 0 ]

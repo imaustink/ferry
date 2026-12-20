@@ -200,12 +200,14 @@ It needs `buildctl` (`brew install buildkit`) and nothing else. Docker Desktop
 does not have to be installed, let alone running.
 
 A tag per build adds up, and the kubelet collects images only once the disk is
-85% full. `ferry image ls` shows what the store holds, each image's size and the
-pods using it. `ferry image rm x` removes an image from every node on this Mac
+85% full. `ferry image ls` shows what every node on this Mac holds, each image's
+size and the pods using it. `ferry image rm x` removes an image from every node on this Mac
 and from `ferry-registry`. `ferry image prune` gives back disk that no image
 needs, and `-a` also removes every image nothing in the cluster references: no
-pod on any node or machine, and no workload template. Both ask the API server
-what is referenced, so neither removes an image a machine is still running.
+pod on any node or machine, and no workload template (a Deployment's old
+revisions, kept for rollback, do not count). Both ask the API server what is
+referenced, and refuse when it does not answer, so neither removes an image a
+machine is still running.
 
 The builder speaks mutual TLS, because it has to listen on the pod's real
 address, the only path the Mac has to it, and that address is on a network

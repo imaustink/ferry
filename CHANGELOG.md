@@ -12,7 +12,7 @@ From v1.0.0, what may and may not change between releases is in
 - **`ferry image ls`, `ferry image rm` and `ferry image prune`.** Nothing used
   to show what the image store held or take anything out of it, and the
   kubelet collects images only at 85% disk. One cluster held 85 images behind 3
-  running containers, 29 GiB unpacked. `ls` lists the store with each image's
+  running containers, 29 GiB unpacked. `ls` lists every node's store with each image's
   size, unpacked disk and the pods using it. `rm` untags a name or removes an
   image, from every node on this Mac and from `ferry-registry`. `prune` gives
   back disk no image needs, and `-a` removes every image nothing in the cluster
