@@ -74,7 +74,9 @@ contains "the disk comes from SnapshotManager" "$runtime" \
 contains "each node runs from a hard link of its own" "$runtime" \
   'try fm.linkItem(at: shared, to: mine)'
 contains "a snapshot goes once no node links to it" "$runtime" \
-  'if linkCount(shared) == 1 { try? fm.removeItem(atPath: shared) }'
+  'if linkCount(shared) == 1 {'
+contains "  and what it freed is counted only if it went" "$runtime" \
+  'if (try? fm.removeItem(atPath: shared)) != nil { freed += size }'
 contains "a cross-volume copy is renamed into place, never left half-written" "$runtime" \
   'try fm.moveItem(at: partial, to: mine)'
 contains "snapshots from before they were shared are moved into the shared directory" "$runtime" \
