@@ -259,6 +259,91 @@ contains "and ferry build builds the registry" \
 contains "  in a step ferry build runs" "$(sed -n '/^cmd_build()/,/^}/p' "$repo/ferry")" 'ferry_build_steps ferry-cri go'
 echo
 
+printf '\033[1m%s\033[0m\n' "an image build leaves nothing in \$TMPDIR"
+# Every 'ferry image build' that loaded its image left a ferry-build.* directory
+# holding the image tarball: cmd_image_load's RETURN trap replaced the build's,
+# since bash keeps one for the whole shell. 61 GB of them on one Mac.
+uncleared="$(grep -n 'trap .* RETURN' "$repo/ferry" | grep -v 'trap - RETURN EXIT' || true)"
+if [ -z "$uncleared" ]; then ok "every RETURN trap clears itself, and the EXIT trap beside it"
+else bad "a RETURN trap outlives its function: $uncleared"; fi
+# A RETURN trap does not run when ferry is interrupted mid-build; an EXIT trap
+# does, so each staging directory has one of those too.
+is "  and each staging directory is removed on exit as well" \
+  "$(grep -c "trap \"rm -rf '\$staging'\" EXIT" "$repo/ferry")" \
+  "$(grep -c 'trap .* RETURN' "$repo/ferry")"
+contains "a build loads its image in a subshell" \
+  "$(sed -n '/^cmd_image_build()/,/^}/p' "$repo/ferry")" '( trap '"'exit 143'"' TERM; cmd_image_load "$layout" )'
+# ferry's own cmd_image_build and cmd_image_load, run for real: everything they
+# call outside themselves is stubbed, and TMPDIR is a directory of our own, so
+# whatever they leave behind is there to see.
+build_harness="$sandbox/build-harness.sh"
+cat > "$build_harness" <<'HARNESS'
+# usage: build-harness.sh FERRY CONTEXT LAYOUT; TMPDIR is where staging goes,
+# STOP_IN=build|load holds the build there until it is signalled, and
+# $STARTED is touched once it is.
+eval "$(sed -n '/^cmd_image_build()/,/^}/p; /^cmd_image_load()/,/^}/p' "$1")"
+layout_src="$3"
+ok() { :; }; bold() { :; }; warn() { :; }; bad() { echo "bad: $*" >&2; }
+ferry_builder_up() { :; }; ferry_builder_ip() { echo 127.0.0.1; }; ferry_buildctl_tls() { :; }
+load_into_added_nodes() { :; }; machine_registry_add() { :; }
+machine_registry_enabled() { return 1; }; running() { return 1; }
+buildctl() {
+  local a dest=""
+  for a in "$@"; do case "$a" in *dest=*) dest="${a##*dest=}" ;; esac; done
+  if [ "${STOP_IN:-}" = build ]; then : > "$STARTED"; sleep 30; fi
+  tar -cf "$dest" -C "$layout_src" .
+}
+nc() {
+  cat >/dev/null
+  if [ "${STOP_IN:-}" = load ]; then : > "$STARTED"; sleep 30; fi
+  echo '{"images":["demo:dev"]}'
+}
+cmd_image_build -t demo:dev "$2"
+HARNESS
+build_ctx="$sandbox/build-ctx"; build_layout="$sandbox/build-layout"
+mkdir -p "$build_ctx" "$build_layout"
+echo 'FROM scratch' > "$build_ctx/Dockerfile"
+echo '{"imageLayoutVersion":"1.0.0"}' > "$build_layout/oci-layout"
+echo '{"schemaVersion":2,"manifests":[]}' > "$build_layout/index.json"
+# cmd_image_load wants ferry-cri's socket to exist; nc, stubbed, answers for it.
+export FERRY_EXEC_SOCK="$sandbox/exec.sock"
+python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$FERRY_EXEC_SOCK"
+
+t="$(mktemp -d "$sandbox/build.XXXX")"
+if out="$(TMPDIR="$t" bash "$build_harness" "$repo/ferry" "$build_ctx" "$build_layout" 2>&1)"; then
+  left="$(ls "$t")"
+  if [ -z "$left" ]; then ok "  and ferry's build and load remove both directories"
+  else bad "  ferry's build and load left: $left"; fi
+else
+  bad "  ferry's build and load, stubbed, did not finish: $out"
+fi
+# And interrupted part-way, in the build and in the load, as Ctrl-C (INT, to
+# the whole process group) or a kill (TERM) would. set -m runs the job in its
+# own process group with INT not ignored, as a foreground command in a
+# terminal would be.
+for stage in build load; do
+  for sig in INT TERM; do
+    t="$(mktemp -d "$sandbox/interrupt.XXXX")"; started="$sandbox/started"; rm -f "$started"
+    ( set -m
+      TMPDIR="$t" STOP_IN="$stage" STARTED="$started" \
+        bash "$build_harness" "$repo/ferry" "$build_ctx" "$build_layout" >/dev/null 2>&1 &
+      pid=$!
+      i=0; while [ ! -e "$started" ] && [ "$i" -lt 100 ]; do sleep 0.05; i=$((i + 1)); done
+      kill -"$sig" -- -"$pid" 2>/dev/null
+      wait "$pid" 2>/dev/null
+      # wait is for the harness alone. The load runs in a subshell, a process
+      # of its own in the same group, that may still be running its EXIT trap:
+      # look once the whole group is gone.
+      i=0; while kill -0 -- -"$pid" 2>/dev/null && [ "$i" -lt 100 ]; do sleep 0.05; i=$((i + 1)); done
+    ) 2>/dev/null
+    left="$(ls "$t")"
+    if [ ! -e "$started" ]; then bad "  the $stage never started, so SIG$sig was not tried"
+    elif [ -z "$left" ]; then ok "  and so does one stopped by SIG$sig in the $stage"
+    else bad "  one stopped by SIG$sig in the $stage left: $left"; fi
+  done
+done
+echo
+
 # --- NetworkPolicy on a kernel without nf_tables ------------------------------
 
 printf '\033[1m%s\033[0m\n' "NetworkPolicies are only called enforced where they can be"
