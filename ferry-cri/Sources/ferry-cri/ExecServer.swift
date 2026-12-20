@@ -32,6 +32,16 @@ struct ExecHeader: Decodable {
     var stdin: Bool?
     /// "loadimage": an OCI layout directory to take images from.
     var path: String?
+    /// "rmimage": the image to remove, by name or ID; "force" removes it even
+    /// while a pod uses it. "pruneimages": "all" takes every unused image, not
+    /// only the ones with no name left.
+    var image: String?
+    var force: Bool?
+    var all: Bool?
+    /// "pruneimages": names something in the cluster still references, which
+    /// this node cannot see -- a pod on a machine or another node, a pending
+    /// one, a Deployment scaled to zero. The CLI asks the API server.
+    var keep: [String]?
     /// The environment to run the command with. A CNI plugin needs one -- the
     /// verb and the container id travel in it -- and `kubectl exec` does not.
     var env: [String]?
@@ -285,6 +295,40 @@ final class ExecServer: @unchecked Sendable {
                 var line = encoded
                 line.append(0x0A)
                 _ = line.withUnsafeBytes { Darwin.write(socket.descriptor, $0.baseAddress, $0.count) }
+            }
+            return
+        }
+
+        // Image housekeeping for `ferry image ls|rm|prune`. Answered in tab
+        // separated lines, not JSON, so the shell reads them with awk:
+        //   images      one line per image (PodRuntime.imageListing)
+        //   rmimage     "removed\t<what>" lines, then "freed\t<bytes>"
+        //   pruneimages the same
+        // and "error\t<message>" in place of the rest when it fails.
+        if header.op == "images" || header.op == "rmimage" || header.op == "pruneimages" {
+            var lines: [String]
+            switch header.op {
+            case "images":
+                lines = await runtime.imageListing()
+            case "rmimage":
+                do {
+                    let (removed, freed) = try await runtime.removeImageForUser(
+                        header.image ?? "", force: header.force ?? false)
+                    lines = removed.map { "removed\t\($0)" } + ["freed\t\(freed)"]
+                } catch {
+                    lines = ["error\t\(error)"]
+                }
+            default:
+                let (removed, freed) = await runtime.pruneImages(all: header.all ?? false, keep: header.keep ?? [])
+                lines = removed.map { "removed\t\($0)" } + ["freed\t\(freed)"]
+            }
+            let text = lines.map { $0.replacingOccurrences(of: "\n", with: " ") + "\n" }.joined()
+            let bytes = Array(text.utf8)
+            var offset = 0
+            while offset < bytes.count {
+                let n = bytes[offset...].withUnsafeBytes { Darwin.write(socket.descriptor, $0.baseAddress, $0.count) }
+                if n <= 0 { break }
+                offset += n
             }
             return
         }

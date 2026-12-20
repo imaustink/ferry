@@ -947,6 +947,11 @@ ferry -- Kubernetes on a Mac, one virtual machine per pod
                           image, --platform linux/amd64,linux/arm64 for a
                           multi-platform one, --stop to end the builder
   ferry image load <x>    run an image you built elsewhere, without a registry
+  ferry image ls          the images in the store, their size, and what uses them
+  ferry image rm <x>...   remove images from every node here and ferry-registry
+                          (-f even while the cluster references them)
+  ferry image prune       give back disk no image needs; -a also removes every
+                          image nothing in the cluster references (-f not to ask)
   ferry profile           which cluster this command runs, and on what ports
   ferry profile ls        every cluster on this Mac, and which are running
   ferry profile rm <name>  delete a stopped cluster and everything it owns
@@ -5875,6 +5880,293 @@ cmd_image_load() {
   esac
 }
 
+# Image housekeeping: what the store holds, and taking it out again.
+#
+# Nothing used to. The kubelet's image GC removes images only once the disk
+# is 85% full, and a project that tags every build by commit keeps every one of
+# them until then -- 85 images behind 3 running containers on one cluster, and
+# 29 GiB of unpacked disks. ferry-cri answers these over the exec socket, in
+# tab-separated lines (ExecServer.swift), since this script has no JSON parser.
+
+# One request to a node's ferry-cri; prints its reply.
+ferry_cri_op() { # socket json
+  printf '%s\n' "$2" | nc -U "$1" 2>/dev/null
+}
+
+# The exec sockets of every node on this Mac: this one, then each added one.
+ferry_node_sockets() {
+  [ -S "$FERRY_EXEC_SOCK" ] && echo "$FERRY_EXEC_SOCK"
+  local index
+  for index in $(seq 1 "$FERRY_MAX_NODE_SCAN"); do
+    [ -f "$FERRY_RUN/node-$index.pid" ] || continue
+    [ -S "/tmp/ferry-exec$SUFFIX-$index.sock" ] && echo "/tmp/ferry-exec$SUFFIX-$index.sock"
+  done
+}
+
+# 1234567 -> 1.2MB, the units docker prints.
+ferry_human_bytes() {
+  awk -v b="${1:-0}" 'BEGIN {
+    split("B kB MB GB TB", u, " "); i = 1
+    while (b >= 1000 && i < 5) { b /= 1000; i++ }
+    printf (i == 1 ? "%d%s" : (b < 10 ? "%.1f%s" : "%.0f%s")), b, u[i] }'
+}
+
+# Every image reference anything in the cluster holds: pods anywhere, on any
+# node or machine, and the templates of workloads that will make more -- a
+# Deployment scaled to zero still means its image. One a line, both as
+# written and without a pinned digest, so `app:v1@sha256:...` keeps app:v1.
+#
+# This is the part a node cannot answer for itself. Pods on machines run from
+# containerd there and pull loaded images from ferry-registry, so node 0's
+# store sees none of them, and pruning by node 0's view alone would delete
+# images machines still need.
+ferry_cluster_images() {
+  local out
+  out="$(KUBECONFIG="$FERRY_HOME/admin.conf" kubectl get \
+      pods,deployments,statefulsets,daemonsets,replicasets,jobs,cronjobs -A \
+      -o jsonpath='{..image}' 2>/dev/null)" || return 1
+  local ref
+  for ref in $out; do
+    echo "$ref"
+    case "$ref" in
+      *@*) local base="${ref%%@*}"
+           case "${base##*/}" in *:*) echo "$base" ;; esac ;;
+    esac
+  done | sort -u
+}
+
+# The registry's store, if this cluster has one with anything in it.
+ferry_registry_store() {
+  [ -x "$here/bin/ferry-registry" ] && [ -f "$REGISTRY_DIR/index.json" ]
+}
+
+cmd_image_ls() {
+  local quiet=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -q|--quiet) quiet=1; shift ;;
+      -h|--help)
+        echo "usage: ferry image ls [-q]"
+        echo
+        echo "  The images in this node's store, one row per name, with the pods"
+        echo "  using each. SIZE is the image's compressed content, as a registry"
+        echo "  and the kubelet report it; DISK is its unpacked root filesystem."
+        echo "  -q   image IDs only"
+        return 0 ;;
+      *) bad "unknown argument $1"; return 2 ;;
+    esac
+  done
+  [ -S "$FERRY_EXEC_SOCK" ] || { bad "ferry is not up"; return 1; }
+  local reply; reply="$(ferry_cri_op "$FERRY_EXEC_SOCK" '{"op":"images"}')"
+  case "$reply" in
+    error*) bad "${reply#error	}"; return 1 ;;
+  esac
+  if [ -n "$quiet" ]; then
+    [ -n "$reply" ] && printf '%s\n' "$reply" | cut -f1 | sort -u
+    return 0
+  fi
+
+  local id size disk loaded users tags name total_disk=0 count=0
+  local rows=""
+  # Read on \037, not the tab: a tab is whitespace to `read`, and runs of
+  # whitespace separators collapse, so an image with no users would shift its
+  # names into that column.
+  while IFS=$'\037' read -r id size disk loaded users tags; do
+    [ -n "$id" ] || continue
+    count=$((count + 1))
+    total_disk=$((total_disk + disk))
+    local short="${id#sha256:}"; short="${short:0:12}"
+    local source=pulled; [ "$loaded" = 1 ] && source=loaded
+    [ -n "$users" ] || users="-"
+    [ -n "$tags" ] || tags="<none>"
+    local IFS_save="$IFS"; IFS=,
+    for name in $tags; do
+      rows+="$name"$'\t'"$short"$'\t'"$(ferry_human_bytes "$size")"$'\t'"$(ferry_human_bytes "$disk")"$'\t'"$source"$'\t'"${users//,/, }"$'\n'
+    done
+    IFS="$IFS_save"
+  done < <(printf '%s\n' "$reply" | tr '\t' '\037')
+
+  {
+    printf 'IMAGE\tID\tSIZE\tDISK\tSOURCE\tUSED BY\n'
+    printf '%s' "$rows" | sort
+  } | column -t -s $'\t'
+
+  echo
+  echo "  $count images, $(ferry_human_bytes "$total_disk") unpacked on this node"
+  if ferry_registry_store; then
+    local shared; shared="$("$here/bin/ferry-registry" list --store "$REGISTRY_DIR" 2>/dev/null | grep -c .)"
+    local bytes; bytes="$(du -sk "$REGISTRY_DIR" 2>/dev/null | awk '{print $1 * 1024}')"
+    echo "  $shared shared with machines and other nodes through ferry-registry ($(ferry_human_bytes "$bytes"))"
+  fi
+  echo "  Pods on machines are not listed here: 'kubectl get pods -o wide' shows where each runs."
+}
+
+cmd_image_rm() {
+  local force="" names=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -f|--force) force=1; shift ;;
+      -h|--help)
+        echo "usage: ferry image rm [-f] <name|id>..."
+        echo
+        echo "  Remove images from every node on this Mac and from ferry-registry."
+        echo "  A name that is one of several for the same image is untagged; the"
+        echo "  last name, or an ID, removes the image and gives its disk back."
+        echo "  Refused while anything in the cluster references it, since a loaded"
+        echo "  image has no registry to come back from."
+        echo "  -f   remove it anyway"
+        return 0 ;;
+      -*) bad "unknown flag $1"; return 2 ;;
+      *) names+=("$1"); shift ;;
+    esac
+  done
+  [ ${#names[@]} -gt 0 ] || { bad "usage: ferry image rm [-f] <name|id>..."; return 2; }
+  [ -S "$FERRY_EXEC_SOCK" ] || { bad "ferry is not up"; return 1; }
+
+  local referenced=""
+  [ -z "$force" ] && referenced="$(ferry_cluster_images)"
+
+  local name sock reply line status=0 freed=0 found any_removed force_json=false
+  [ -n "$force" ] && force_json=true
+  local -a socks=(); while IFS= read -r sock; do socks+=("$sock"); done < <(ferry_node_sockets)
+  for name in "${names[@]}"; do
+    # The cluster check, by name: a node knows only its own pods.
+    if [ -z "$force" ] && ferry_reference_in "$name" "$referenced"; then
+      bad "$name is referenced in the cluster; delete what uses it first, or pass -f"
+      echo "    kubectl get pods,deployments,statefulsets,daemonsets,jobs,cronjobs -A -o wide | grep -F '${name##*/}'"
+      status=1; continue
+    fi
+    found=""; any_removed=""
+    for sock in "${socks[@]}"; do
+      reply="$(ferry_cri_op "$sock" "{\"op\":\"rmimage\",\"image\":\"$name\",\"force\":$force_json}")"
+      while IFS=$'\t' read -r kind line; do
+        case "$kind" in
+          removed) found=1; [ -n "$any_removed" ] || ok "$line"; ;;
+          freed)   freed=$((freed + line)) ;;
+          error)
+            case "$line" in
+              "not found: "*) ;;   # this node never had it; another may
+              *) bad "$line"; status=1; found=1 ;;
+            esac ;;
+        esac
+      done <<< "$reply"
+      [ -n "$found" ] && any_removed=1
+    done
+    if ferry_registry_store; then
+      local gone; gone="$("$here/bin/ferry-registry" rm --store "$REGISTRY_DIR" "$name" 2>/dev/null)"
+      if [ -n "$gone" ]; then
+        found=1; ok "removed $gone from ferry-registry"
+      fi
+    fi
+    [ -n "$found" ] || { bad "no such image: $name"; status=1; }
+  done
+  [ "$freed" -gt 0 ] && echo "  $(ferry_human_bytes "$freed") freed"
+  return "$status"
+}
+
+# Whether a name is among references, compared the way the store compares
+# them: docker.io/library/ and :latest are implied.
+ferry_reference_in() { # name references
+  local want; want="$(ferry_normalize_ref "$1")"
+  local ref
+  while IFS= read -r ref; do
+    [ -n "$ref" ] || continue
+    [ "$(ferry_normalize_ref "$ref")" = "$want" ] && return 0
+  done <<< "$2"
+  return 1
+}
+
+ferry_normalize_ref() {
+  local ref="$1" domain="" rest="$1"
+  case "$ref" in sha256:*) echo "$ref"; return ;; esac
+  case "${ref%%/*}" in
+    localhost|*.*|*:*) [ "${ref#*/}" != "$ref" ] && { domain="${ref%%/*}"; rest="${ref#*/}"; } ;;
+  esac
+  [ -n "$domain" ] || { domain=docker.io; case "$rest" in */*) ;; *) rest="library/$rest" ;; esac; }
+  case "${rest##*/}" in *:*|*@*) ;; *) rest="${rest}:latest" ;; esac
+  echo "$domain/$rest"
+}
+
+cmd_image_prune() {
+  local all="" force=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -a|--all) all=1; shift ;;
+      -f|--force) force=1; shift ;;
+      -h|--help)
+        echo "usage: ferry image prune [-a] [-f]"
+        echo
+        echo "  Give back the disk images no longer need: image content and unpacked"
+        echo "  root filesystems that no image refers to, and images with no name left."
+        echo "  -a   also every image nothing in the cluster references -- no pod, on"
+        echo "       any node or machine, and no Deployment, StatefulSet, DaemonSet,"
+        echo "       Job or CronJob. A loaded image removed this way has to be built or"
+        echo "       loaded again. Asks first."
+        echo "  -f   do not ask"
+        return 0 ;;
+      *) bad "unknown argument $1"; return 2 ;;
+    esac
+  done
+  [ -S "$FERRY_EXEC_SOCK" ] || { bad "ferry is not up"; return 1; }
+
+  local keep
+  keep="$(ferry_cluster_images)" || {
+    bad "could not ask the API server what the cluster uses; not pruning"
+    return 1
+  }
+
+  if [ -n "$all" ] && [ -z "$force" ]; then
+    echo "This removes every image that nothing in the cluster references,"
+    echo "including images you loaded or built, which cannot be pulled back."
+    if [ ! -t 0 ]; then
+      bad "not a terminal to ask on; pass -f to prune without asking"
+      return 1
+    fi
+    local answer; printf 'Are you sure? [y/N] '; read -r answer
+    case "$answer" in y|Y|yes) ;; *) echo "  nothing removed"; return 0 ;; esac
+  fi
+
+  # The keep list as a JSON array. Image references cannot hold a quote or a
+  # backslash, so there is nothing to escape.
+  local json="" ref
+  while IFS= read -r ref; do
+    [ -n "$ref" ] && json="${json:+$json,}\"$ref\""
+  done <<< "$keep"
+  local all_json=false; [ -n "$all" ] && all_json=true
+  local req="{\"op\":\"pruneimages\",\"all\":$all_json,\"keep\":[$json]}"
+
+  local sock reply kind line freed=0 removed=0
+  local -a seen=()
+  while IFS= read -r sock; do
+    reply="$(ferry_cri_op "$sock" "$req")"
+    [ -n "$reply" ] || { warn "a node did not answer: $sock"; continue; }
+    while IFS=$'\t' read -r kind line; do
+      case "$kind" in
+        removed)
+          # Each node reports the images it held; say each name once.
+          case " ${seen[*]-} " in *" $line "*) ;; *) seen+=("$line"); ok "$line"; removed=$((removed + 1)) ;; esac ;;
+        freed) freed=$((freed + line)) ;;
+        error) bad "$line" ;;
+      esac
+    done <<< "$reply"
+  done < <(ferry_node_sockets)
+
+  if [ -n "$all" ] && ferry_registry_store; then
+    local before after name
+    before="$(du -sk "$REGISTRY_DIR" 2>/dev/null | awk '{print $1}')"
+    while IFS= read -r name; do
+      [ -n "$name" ] || continue
+      ok "removed $name from ferry-registry"
+      case " ${seen[*]-} " in *" deleted $name "*) ;; *) removed=$((removed + 1)) ;; esac
+    done < <(printf '%s\n' "$keep" | "$here/bin/ferry-registry" prune --store "$REGISTRY_DIR" 2>/dev/null)
+    after="$(du -sk "$REGISTRY_DIR" 2>/dev/null | awk '{print $1}')"
+    [ -n "$before" ] && [ -n "$after" ] && [ "$before" -gt "$after" ] && freed=$((freed + (before - after) * 1024))
+  fi
+
+  echo "  $removed removed, $(ferry_human_bytes "$freed") freed"
+  [ -n "$all" ] || echo "  'ferry image prune -a' also removes images nothing in the cluster uses"
+}
+
 # What this checkout is using, and why.
 #
 # Worth being able to ask: when two clusters are running on one Mac the first
@@ -7599,7 +7891,7 @@ ferry_complete_sub() { # command -> its subcommands or flags
     kubeconfig) echo "--merge" ;;
     service)    echo "install uninstall status" ;;
     node)       echo "add rm ls" ;;
-    image)      echo "build load ls" ;;
+    image)      echo "build load ls rm prune" ;;
     profile)    echo "ls rm" ;;
     addons)     echo "list enable disable images" ;;
     token)      echo "create" ;;
@@ -7750,8 +8042,10 @@ case "${1:-}" in
               case "${1:-}" in
                 build) shift; cmd_image_build "$@" ;;
                 load) shift; cmd_image_load "$@" ;;
-                ls|"") KUBECONFIG="$FERRY_HOME/admin.conf" kubectl get pods -A -o jsonpath='{range .items[*]}{.spec.containers[*].image}{"\n"}{end}' 2>/dev/null | sort -u ;;
-                *) bad "usage: ferry image [build|load <name|archive|dir>|ls]"; exit 2 ;;
+                ls|list|"") shift; cmd_image_ls "$@" ;;
+                rm|remove) shift; cmd_image_rm "$@" ;;
+                prune) shift; cmd_image_prune "$@" ;;
+                *) bad "usage: ferry image [build|load <name|archive|dir>|ls|rm <name>...|prune [-a]]"; exit 2 ;;
               esac ;;
   token)      shift; case "${1:-}" in create|"") cmd_token_create ;; *) bad "usage: ferry token create"; exit 2 ;; esac ;;
   join)       shift; cmd_join "$@" ;;

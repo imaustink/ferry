@@ -344,6 +344,74 @@ func collect(store string, idx index) error {
 	return nil
 }
 
+// remove drops the named images from the store, and every blob only they
+// reached, and returns the names it removed. A name the store does not hold is
+// not an error: `ferry image rm` asks every store, and most hold only some.
+func remove(store string, wanted []string) ([]string, error) {
+	drop := map[string]bool{}
+	for _, name := range wanted {
+		if n := normalize(name); n != "" {
+			drop[n] = true
+		}
+	}
+	return rewrite(store, func(name string) bool { return drop[name] })
+}
+
+// prune drops every image whose name is not in keep: `ferry image prune -a`,
+// which works out from the cluster what is still referenced.
+func prune(store string, keep []string) ([]string, error) {
+	kept := map[string]bool{}
+	for _, name := range keep {
+		if n := normalize(name); n != "" {
+			kept[n] = true
+		}
+	}
+	return rewrite(store, func(name string) bool { return !kept[name] })
+}
+
+// rewrite removes the index entries drop says to, under the lock add takes,
+// then collects the blobs nothing reaches any more.
+func rewrite(store string, drop func(name string) bool) ([]string, error) {
+	if _, err := os.Stat(filepath.Join(store, "index.json")); errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	unlock, err := lock(store)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	current, err := readIndex(store)
+	if err != nil {
+		return nil, err
+	}
+	var removed []string
+	kept := current.Manifests[:0]
+	for _, entry := range current.Manifests {
+		name := entry.Annotations[annotationImageName]
+		if name != "" && drop(name) {
+			removed = append(removed, name)
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	if len(removed) == 0 {
+		return nil, nil
+	}
+	current.Manifests = kept
+	data, err := json.MarshalIndent(current, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	if err := writeFile(filepath.Join(store, "index.json"), data); err != nil {
+		return nil, err
+	}
+	sort.Strings(removed)
+	if err := collect(store, current); err != nil {
+		return removed, fmt.Errorf("collecting unused blobs: %w", err)
+	}
+	return removed, nil
+}
+
 // names lists what the store answers to, sorted.
 func names(store string) ([]string, error) {
 	idx, err := readIndex(store)

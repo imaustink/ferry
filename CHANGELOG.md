@@ -7,6 +7,18 @@ From v1.0.0, what may and may not change between releases is in
 
 ## Unreleased
 
+### Added
+
+- **`ferry image ls`, `ferry image rm` and `ferry image prune`.** Nothing used
+  to show what the image store held or take anything out of it, and the
+  kubelet collects images only at 85% disk. One cluster held 85 images behind 3
+  running containers, 29 GiB unpacked. `ls` lists the store with each image's
+  size, unpacked disk and the pods using it. `rm` untags a name or removes an
+  image, from every node on this Mac and from `ferry-registry`. `prune` gives
+  back disk no image needs, and `-a` removes every image nothing in the cluster
+  references. Both check with the API server first, so an image that a pod on a
+  machine uses is kept.
+
 ### Changed
 
 - **A new cluster runs pods on machines by default.** With no config file, or
@@ -55,6 +67,13 @@ From v1.0.0, what may and may not change between releases is in
   the mount is refused ([docs/GAPS.md](docs/GAPS.md)).
 
 ### Fixed
+
+- **Image blobs are collected.** ferry-cri never ran its image store's blob
+  garbage collection, so every image the kubelet removed and every rebuild of a
+  tag left its layers in `content/` (4.8 GiB of 12.3 on one cluster).
+  It now sweeps a minute after an image is removed or replaced, and once after
+  startup for what older versions left. A sweep waits for pulls and loads in
+  progress, since an import reuses blobs already in the store.
 
 - **Pods on shared nodes reach pods on other nodes from their own address.**
   A machine's bridge masqueraded everything outside its own `/24`, so a

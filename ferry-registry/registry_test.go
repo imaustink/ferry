@@ -227,3 +227,60 @@ func TestImportsNothingFromAStoreThatWasNeverLoaded(t *testing.T) {
 		t.Fatalf("import of an empty directory = %v, %v", added, err)
 	}
 }
+
+func TestRemoveDropsTheImageAndOnlyItsBlobs(t *testing.T) {
+	store := t.TempDir()
+	app, appDigest := layout(t, "app:dev", "app")
+	other, otherDigest := layout(t, "quay.io/x/other:1", "other")
+	for _, src := range []string{app, other} {
+		if _, err := add(store, src); err != nil {
+			t.Fatal(err)
+		}
+	}
+	removed, err := remove(store, []string{"app:dev", "never:loaded"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(removed) != 1 || removed[0] != "docker.io/library/app:dev" {
+		t.Fatalf("removed = %v", removed)
+	}
+	if _, err := os.Stat(blobPath(store, appDigest)); err == nil {
+		t.Error("the removed manifest is still on disk")
+	}
+	if _, err := os.Stat(blobPath(store, otherDigest)); err != nil {
+		t.Error("the other image's manifest went with it")
+	}
+	// The other image's manifest, layer, and the config both shared.
+	entries, _ := os.ReadDir(filepath.Join(store, "blobs", "sha256"))
+	if len(entries) != 3 {
+		t.Errorf("%d blobs, want 3", len(entries))
+	}
+}
+
+func TestPruneKeepsOnlyWhatItIsTold(t *testing.T) {
+	store := t.TempDir()
+	for _, name := range []string{"app:a", "app:b", "quay.io/x/other:1"} {
+		src, _ := layout(t, name, name)
+		if _, err := add(store, src); err != nil {
+			t.Fatal(err)
+		}
+	}
+	removed, err := prune(store, []string{"docker.io/library/app:b", "quay.io/x/other:1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(removed) != 1 || removed[0] != "docker.io/library/app:a" {
+		t.Fatalf("removed = %v", removed)
+	}
+	list, _ := names(store)
+	if len(list) != 2 {
+		t.Fatalf("names = %v", list)
+	}
+}
+
+func TestRemoveFromAnEmptyStoreIsNothing(t *testing.T) {
+	removed, err := remove(t.TempDir(), []string{"app:dev"})
+	if err != nil || len(removed) != 0 {
+		t.Fatalf("removed = %v, err = %v", removed, err)
+	}
+}

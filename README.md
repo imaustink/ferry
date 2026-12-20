@@ -87,6 +87,7 @@ nothing: when there is none, or it is another ferry cluster's.
 | pick the Kubernetes version | `--image kindest/node:v1.x` | `--kubernetes-version` | `ferry up --kubernetes-version v1.35`, for a new cluster; `ferry version` lists what is offered |
 | use a local image | `kind load docker-image x` | `minikube image load x` | `ferry image load x` |
 | build one, with no Docker | — | `minikube image build` | `ferry image build -t x .` |
+| list and remove images | `crictl` in the node | `minikube image ls`, `minikube image rm x` | `ferry image ls`, `ferry image rm x`, `ferry image prune -a` |
 | turn on an addon | — | `minikube addons enable x` | `ferry addons enable x` |
 | reach a LoadBalancer | extra port mappings | `minikube tunnel` | nothing to do: it is on `localhost` and the LAN |
 | more nodes | config file | `minikube node add` | `ferry node add x`, or another Mac with `ferry join` |
@@ -197,6 +198,14 @@ in [docs/INSTALL.md](docs/INSTALL.md).
 
 It needs `buildctl` (`brew install buildkit`) and nothing else. Docker Desktop
 does not have to be installed, let alone running.
+
+A tag per build adds up, and the kubelet collects images only once the disk is
+85% full. `ferry image ls` shows what the store holds, each image's size and the
+pods using it. `ferry image rm x` removes an image from every node on this Mac
+and from `ferry-registry`. `ferry image prune` gives back disk that no image
+needs, and `-a` also removes every image nothing in the cluster references: no
+pod on any node or machine, and no workload template. Both ask the API server
+what is referenced, so neither removes an image a machine is still running.
 
 The builder speaks mutual TLS, because it has to listen on the pod's real
 address, the only path the Mac has to it, and that address is on a network
