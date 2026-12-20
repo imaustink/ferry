@@ -3321,12 +3321,35 @@ actor PodRuntime {
         blobSweepRunning = true
         defer { blobSweepRunning = false }
         while imageWrites > 0 { try? await Task.sleep(for: .milliseconds(50)) }
+        return await collectOrphanedBlobs()
+    }
+
+    /// The sweep itself. The caller holds blobSweepRunning with no write in
+    /// flight.
+    private func collectOrphanedBlobs() async -> UInt64 {
         do {
             return try await store.cleanUpOrphanedBlobs().freed
         } catch {
             print("    images    blob sweep failed: \(error)")
             return 0
         }
+    }
+
+    /// A sweep now if nothing is writing to the store, for `ferry image rm`
+    /// and `prune` to report what they freed. Never waits: with a pull or a
+    /// load in flight -- a multi-GB one can take minutes -- the command would
+    /// hang on it, and hold the kubelet's next pull off while it did. Then the
+    /// scheduled sweep collects the blobs instead, and this returns 0. The
+    /// check and the claim have no await between them, so on the actor a
+    /// write cannot begin in between.
+    func sweepBlobsIfIdle() async -> UInt64 {
+        guard imageWrites == 0, !blobSweepRunning else {
+            scheduleBlobSweep()
+            return 0
+        }
+        blobSweepRunning = true
+        defer { blobSweepRunning = false }
+        return await collectOrphanedBlobs()
     }
 
     /// One sweep a minute after the first reason for one, however many came
@@ -3441,7 +3464,7 @@ actor PodRuntime {
         }
         var freed = await removeImage(id)
         recordLoaded(adding: [], removing: names)
-        freed += await sweepBlobs()
+        freed += await sweepBlobsIfIdle()
         return (names.isEmpty ? ["deleted \(id)"] : names.map { "deleted \($0)" }, freed)
     }
 
@@ -3462,7 +3485,7 @@ actor PodRuntime {
             removed += names.isEmpty ? ["deleted \(id)"] : names.map { "deleted \($0)" }
         }
         freed += sweepImageDisks().freed
-        freed += await sweepBlobs()
+        freed += await sweepBlobsIfIdle()
         return (removed.sorted(), freed)
     }
 
