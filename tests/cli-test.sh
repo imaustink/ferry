@@ -330,7 +330,12 @@ for stage in build load; do
       pid=$!
       i=0; while [ ! -e "$started" ] && [ "$i" -lt 100 ]; do sleep 0.05; i=$((i + 1)); done
       kill -"$sig" -- -"$pid" 2>/dev/null
-      wait "$pid" 2>/dev/null ) 2>/dev/null
+      wait "$pid" 2>/dev/null
+      # wait is for the harness alone. The load runs in a subshell, a process
+      # of its own in the same group, that may still be running its EXIT trap:
+      # look once the whole group is gone.
+      i=0; while kill -0 -- -"$pid" 2>/dev/null && [ "$i" -lt 100 ]; do sleep 0.05; i=$((i + 1)); done
+    ) 2>/dev/null
     left="$(ls "$t")"
     if [ ! -e "$started" ]; then bad "  the $stage never started, so SIG$sig was not tried"
     elif [ -z "$left" ]; then ok "  and so does one stopped by SIG$sig in the $stage"
