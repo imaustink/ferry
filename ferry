@@ -5938,15 +5938,27 @@ ferry_human_bytes() {
 # Deployment scaled to zero still means its image. One a line, both as
 # written and without a pinned digest, so `app:v1@sha256:...` keeps app:v1.
 #
+# ReplicaSets count only while they want pods. A Deployment keeps its old
+# revisions' ReplicaSets at zero replicas for rollback (revisionHistoryLimit,
+# ten by default), and counting those would keep the last ten builds of every
+# Deployment through `prune -a`. The current revision is the Deployment's own
+# template, which is listed anyway.
+#
 # This is the part a node cannot answer for itself. Pods on machines run from
 # containerd there and pull loaded images from ferry-registry, so node 0's
 # store sees none of them, and pruning by node 0's view alone would delete
 # images machines still need.
 ferry_cluster_images() {
-  local out
+  local out sets
   out="$(KUBECONFIG="$FERRY_HOME/admin.conf" kubectl get \
-      pods,deployments,statefulsets,daemonsets,replicasets,jobs,cronjobs -A \
+      pods,deployments,statefulsets,daemonsets,jobs,cronjobs -A \
       -o jsonpath='{..image}' 2>/dev/null)" || return 1
+  # Replicas, a tab, then that ReplicaSet's images. Filtered here, not with a
+  # jsonpath filter: kubectl's compares a number against a literal as
+  # "incompatible types".
+  sets="$(KUBECONFIG="$FERRY_HOME/admin.conf" kubectl get replicasets -A \
+      -o jsonpath='{range .items[*]}{.spec.replicas}{"\t"}{..image}{"\n"}{end}' 2>/dev/null)" || return 1
+  out="$out $(printf '%s\n' "$sets" | awk -F'\t' '$1 == "" || $1 > 0 { print $2 }')"
   local ref
   for ref in $out; do
     echo "$ref"
@@ -5962,6 +5974,47 @@ ferry_registry_store() {
   [ -x "$here/bin/ferry-registry" ] && [ -f "$REGISTRY_DIR/index.json" ]
 }
 
+# The `images` listing of every node on this Mac, merged into one line per
+# image ID: names and users are the union, DISK the sum (each node unpacks its
+# own copy), loaded if any node loaded it. A node that fails to answer is
+# reported and left out; it fails only if none answered.
+ferry_image_listing() {
+  local sock reply all="" answered=""
+  while IFS= read -r sock; do
+    reply="$(ferry_cri_op "$sock" '{"op":"images"}')" || { warn "a node did not answer: $sock" >&2; continue; }
+    case "$reply" in
+      error*) warn "${reply#error	} ($sock)" >&2; continue ;;
+    esac
+    answered=1
+    [ -n "$reply" ] && all+="$reply"$'\n'
+  done < <(ferry_node_sockets)
+  [ -n "$answered" ] || { bad "no node answered" >&2; return 1; }
+  printf '%s' "$all" | awk -F'\t' -v OFS='\t' '
+    function union(have, list,   n, i, parts, seen) {
+      if (list == "") return have
+      n = split(have, parts, ","); for (i = 1; i <= n; i++) seen[parts[i]] = 1
+      n = split(list, parts, ",")
+      for (i = 1; i <= n; i++) if (parts[i] != "" && !(parts[i] in seen)) {
+        seen[parts[i]] = 1; have = (have == "" ? parts[i] : have "," parts[i])
+      }
+      return have
+    }
+    $1 == "" { next }
+    !($1 in size) { order[++count] = $1; size[$1] = $2 }
+    {
+      disk[$1] += $3
+      if ($4 == 1) loaded[$1] = 1
+      users[$1] = union(users[$1], $5)
+      tags[$1] = union(tags[$1], $6)
+    }
+    END {
+      for (i = 1; i <= count; i++) {
+        id = order[i]
+        print id, size[id], disk[id], (id in loaded ? 1 : 0), users[id], tags[id]
+      }
+    }'
+}
+
 cmd_image_ls() {
   local quiet=""
   while [ $# -gt 0 ]; do
@@ -5970,19 +6023,19 @@ cmd_image_ls() {
       -h|--help)
         echo "usage: ferry image ls [-q]"
         echo
-        echo "  The images in this node's store, one row per name, with the pods"
-        echo "  using each. SIZE is the image's compressed content, as a registry"
-        echo "  and the kubelet report it; DISK is its unpacked root filesystem."
+        echo "  The images on every node on this Mac, one row per name, with the"
+        echo "  pods using each. SIZE is the image's compressed content, as a"
+        echo "  registry and the kubelet report it; DISK is its unpacked root"
+        echo "  filesystem, summed over the nodes that hold it."
         echo "  -q   image IDs only"
         return 0 ;;
       *) bad "unknown argument $1"; return 2 ;;
     esac
   done
   [ -S "$FERRY_EXEC_SOCK" ] || { bad "ferry is not up"; return 1; }
-  local reply; reply="$(ferry_cri_op "$FERRY_EXEC_SOCK" '{"op":"images"}')"
-  case "$reply" in
-    error*) bad "${reply#error	}"; return 1 ;;
-  esac
+  local reply nodes
+  reply="$(ferry_image_listing)" || return 1
+  nodes="$(ferry_node_sockets | grep -c .)"
   if [ -n "$quiet" ]; then
     [ -n "$reply" ] && printf '%s\n' "$reply" | cut -f1 | sort -u
     return 0
@@ -6014,7 +6067,8 @@ cmd_image_ls() {
   } | column -t -s $'\t'
 
   echo
-  echo "  $count images, $(ferry_human_bytes "$total_disk") unpacked on this node"
+  local where="on this node"; [ "$nodes" -gt 1 ] && where="across $nodes nodes"
+  echo "  $count images, $(ferry_human_bytes "$total_disk") unpacked $where"
   if ferry_registry_store; then
     local shared; shared="$("$here/bin/ferry-registry" list --store "$REGISTRY_DIR" 2>/dev/null | grep -c .)"
     local bytes; bytes="$(du -sk "$REGISTRY_DIR" 2>/dev/null | awk '{print $1 * 1024}')"
@@ -6045,25 +6099,55 @@ cmd_image_rm() {
   [ ${#names[@]} -gt 0 ] || { bad "usage: ferry image rm [-f] <name|id>..."; return 2; }
   [ -S "$FERRY_EXEC_SOCK" ] || { bad "ferry is not up"; return 1; }
 
-  local referenced=""
-  [ -z "$force" ] && referenced="$(ferry_cluster_images)"
+  # The cluster check fails closed: a node refuses only images its own pods
+  # use, so without the API server's answer nothing protects what machines,
+  # other nodes or a Deployment scaled to zero still need.
+  local referenced="" listing=""
+  if [ -z "$force" ]; then
+    referenced="$(ferry_cluster_images)" || {
+      bad "could not ask the API server what the cluster uses; not removing (pass -f to skip the check)"
+      return 1
+    }
+    # What every node holds, so an ID can be checked by the names it carries.
+    listing="$(ferry_image_listing)" || return 1
+  fi
 
   local name sock reply line status=0 freed=0 found any_removed force_json=false
   [ -n "$force" ] && force_json=true
   local -a socks=(); while IFS= read -r sock; do socks+=("$sock"); done < <(ferry_node_sockets)
   for name in "${names[@]}"; do
-    # The cluster check, by name: a node knows only its own pods.
-    if [ -z "$force" ] && ferry_reference_in "$name" "$referenced"; then
-      bad "$name is referenced in the cluster; delete what uses it first, or pass -f"
-      echo "    kubectl get pods,deployments,statefulsets,daemonsets,jobs,cronjobs -A -o wide | grep -F '${name##*/}'"
-      status=1; continue
+    # The cluster check: a node knows only its own pods. A name is checked as
+    # itself; an ID by every name the image has on any node.
+    if [ -z "$force" ]; then
+      local check ref hit=""
+      check="$(ferry_image_names_for "$name" "$listing")" || { status=1; continue; }
+      while IFS= read -r ref; do
+        [ -n "$ref" ] || continue
+        if ferry_reference_in "$ref" "$referenced"; then hit="$ref"; break; fi
+      done <<< "$check"
+      if [ -n "$hit" ]; then
+        local as=""; [ "$hit" = "$name" ] || as=" as $hit"
+        bad "$name is referenced in the cluster$as; delete what uses it first, or pass -f"
+        echo "    kubectl get pods,deployments,statefulsets,daemonsets,jobs,cronjobs -A -o wide | grep -F '${hit##*/}'"
+        status=1; continue
+      fi
     fi
     found=""; any_removed=""
+    # The names ferry-registry should drop: each one a node deleted or
+    # untagged, not what was typed -- an ID means nothing to the registry, and
+    # deleting the last name on a node deletes every alias with it.
+    local -a registry_names=()
     for sock in "${socks[@]}"; do
       reply="$(ferry_cri_op "$sock" "{\"op\":\"rmimage\",\"image\":\"$name\",\"force\":$force_json}")"
       while IFS=$'\t' read -r kind line; do
         case "$kind" in
-          removed) found=1; [ -n "$any_removed" ] || ok "$line"; ;;
+          removed)
+            found=1; [ -n "$any_removed" ] || ok "$line"
+            case "$line" in
+              "deleted sha256:"*) ;;   # an image with no name; the registry holds only names
+              "deleted "*)  registry_names+=("${line#deleted }") ;;
+              "untagged "*) registry_names+=("${line#untagged }") ;;
+            esac ;;
           freed)   freed=$((freed + line)) ;;
           error)
             case "$line" in
@@ -6075,15 +6159,47 @@ cmd_image_rm() {
       [ -n "$found" ] && any_removed=1
     done
     if ferry_registry_store; then
-      local gone; gone="$("$here/bin/ferry-registry" rm --store "$REGISTRY_DIR" "$name" 2>/dev/null)"
-      if [ -n "$gone" ]; then
+      # No node had it: it may be in the registry alone, for machines.
+      [ ${#registry_names[@]} -gt 0 ] || registry_names=("$name")
+      local gone
+      while IFS= read -r gone; do
+        [ -n "$gone" ] || continue
         found=1; ok "removed $gone from ferry-registry"
-      fi
+      done < <("$here/bin/ferry-registry" rm --store "$REGISTRY_DIR" "${registry_names[@]}" 2>/dev/null)
     fi
     [ -n "$found" ] || { bad "no such image: $name"; status=1; }
   done
   [ "$freed" -gt 0 ] && echo "  $(ferry_human_bytes "$freed") freed"
   return "$status"
+}
+
+# What `ferry image rm` should check the cluster for, one a line: the
+# argument itself when it is a name, or every name of the image when it is an
+# ID or the start of one (4+ hex digits), resolved the way ferry-cri resolves
+# it -- a name first. listing is ferry_image_listing's output. Fails, saying
+# so, when an ID prefix matches more than one image.
+ferry_image_names_for() { # argument listing
+  local want; want="$(ferry_normalize_ref "$1")"
+  if printf '%s\n' "$2" | awk -F'\t' -v want="$want" '
+       { n = split($6, t, ","); for (i = 1; i <= n; i++) if (t[i] == want) found = 1 }
+       END { exit !found }'; then
+    echo "$1"; return 0
+  fi
+  local hex="${1#sha256:}"
+  case "$hex" in *[!0-9a-fA-F]*|"") echo "$1"; return 0 ;; esac
+  [ ${#hex} -ge 4 ] || { echo "$1"; return 0; }
+  hex="$(printf '%s' "$hex" | tr 'A-F' 'a-f')"
+  local matches
+  matches="$(printf '%s\n' "$2" | awk -F'\t' -v hex="$hex" '
+    $1 != "" { id = $1; sub(/^sha256:/, "", id); if (index(id, hex) == 1) print }')"
+  local count; count="$(printf '%s' "$matches" | grep -c .)"
+  if [ "$count" -gt 1 ]; then
+    bad "$1 matches $count images; give more of the ID" >&2
+    return 1
+  fi
+  echo "$1"
+  [ "$count" -eq 1 ] && printf '%s\n' "$matches" | cut -f6 | tr ',' '\n' | grep .
+  return 0
 }
 
 # Whether a name is among references, compared the way the store compares
@@ -6122,8 +6238,9 @@ cmd_image_prune() {
         echo "  root filesystems that no image refers to, and images with no name left."
         echo "  -a   also every image nothing in the cluster references -- no pod, on"
         echo "       any node or machine, and no Deployment, StatefulSet, DaemonSet,"
-        echo "       Job or CronJob. A loaded image removed this way has to be built or"
-        echo "       loaded again. Asks first."
+        echo "       Job or CronJob. The old ReplicaSets a Deployment keeps for rollback"
+        echo "       do not count, so an image only they name is removed. A loaded image"
+        echo "       removed this way has to be built or loaded again. Asks first."
         echo "  -f   do not ask"
         return 0 ;;
       *) bad "unknown argument $1"; return 2 ;;
