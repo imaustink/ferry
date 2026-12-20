@@ -263,18 +263,43 @@ printf '\033[1m%s\033[0m\n' "an image build leaves nothing in \$TMPDIR"
 # Every 'ferry image build' that loaded its image left a ferry-build.* directory
 # holding the image tarball: cmd_image_load's RETURN trap replaced the build's,
 # since bash keeps one for the whole shell. 61 GB of them on one Mac.
-uncleared="$(grep -n 'trap .* RETURN' "$repo/ferry" | grep -v 'trap - RETURN' || true)"
-if [ -z "$uncleared" ]; then ok "every RETURN trap clears itself"
+uncleared="$(grep -n 'trap .* RETURN' "$repo/ferry" | grep -v 'trap - RETURN EXIT' || true)"
+if [ -z "$uncleared" ]; then ok "every RETURN trap clears itself, and the EXIT trap beside it"
 else bad "a RETURN trap outlives its function: $uncleared"; fi
+# A RETURN trap does not run when ferry is interrupted mid-build; an EXIT trap
+# does, so each staging directory has one of those too.
+is "  and each staging directory is removed on exit as well" \
+  "$(grep -c "trap \"rm -rf '\$staging'\" EXIT" "$repo/ferry")" \
+  "$(grep -c 'trap .* RETURN' "$repo/ferry")"
 contains "a build loads its image in a subshell" \
   "$(sed -n '/^cmd_image_build()/,/^}/p' "$repo/ferry")" '( cmd_image_load "$layout" )'
 # The same shape as cmd_image_build and cmd_image_load, run for real.
 left="$(bash -c '
-  load()  { local s; s="$(mktemp -d "$1/load.XXXX")";  trap "rm -rf '"'"'$s'"'"'; trap - RETURN" RETURN; :; }
-  build() { local s; s="$(mktemp -d "$1/build.XXXX")"; trap "rm -rf '"'"'$s'"'"'; trap - RETURN" RETURN; ( load "$1" ) || return 1; :; }
+  load()  { local s; s="$(mktemp -d "$1/load.XXXX")";  trap "rm -rf '"'"'$s'"'"'; trap - RETURN EXIT" RETURN; :; }
+  build() { local s; s="$(mktemp -d "$1/build.XXXX")"; trap "rm -rf '"'"'$s'"'"'; trap - RETURN EXIT" RETURN; ( load "$1" ) || return 1; :; }
   t="$(mktemp -d)"; build "$t"; ls "$t"; rm -rf "$t"')"
 if [ -z "$left" ]; then ok "  and that shape removes both directories"
 else bad "  that shape left: $left"; fi
+# And interrupted part-way, as Ctrl-C (INT, to the whole process group) or a
+# kill (TERM) would. set -m runs the job in its own process group with INT not
+# ignored, as a foreground command in a terminal would be.
+for sig in INT TERM; do
+  t="$(mktemp -d "$sandbox/interrupt.XXXX")"
+  ( set -m
+    bash -c '
+      build() { local s; s="$(mktemp -d "$1/build.XXXX")"
+        trap "rm -rf '"'"'$s'"'"'; trap - RETURN EXIT" RETURN; trap "rm -rf '"'"'$s'"'"'" EXIT
+        : > "$1/started"; sleep 30; }
+      build "$1"' _ "$t" &
+    pid=$!
+    i=0; while [ ! -e "$t/started" ] && [ "$i" -lt 100 ]; do sleep 0.05; i=$((i + 1)); done
+    kill -"$sig" -- -"$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null ) 2>/dev/null
+  rm -f "$t/started"
+  left="$(ls "$t")"
+  if [ -z "$left" ]; then ok "  and so does one stopped by SIG$sig"
+  else bad "  one stopped by SIG$sig left: $left"; fi
+done
 echo
 
 # --- NetworkPolicy on a kernel without nf_tables ------------------------------

@@ -5492,7 +5492,12 @@ ferry_image_build_darwin() {
   bold "building $tag (darwin)"
   local staging; staging="$(mktemp -d "${TMPDIR:-/tmp}/ferry-build.XXXXXX")"
   # shellcheck disable=SC2064
-  trap "rm -rf '$staging'; trap - RETURN" RETURN
+  trap "rm -rf '$staging'; trap - RETURN EXIT" RETURN
+  # RETURN only fires on a normal return. EXIT also fires when ferry exits, or
+  # is killed by Ctrl-C or a TERM, mid-way -- bash runs it, then dies by the
+  # same signal. The RETURN trap clears both.
+  # shellcheck disable=SC2064
+  trap "rm -rf '$staging'" EXIT
   local layout="$staging/layout"
 
   # -golden/-macvm are only used if the Dockerfile has a RUN; ferry-mkimage
@@ -5690,7 +5695,12 @@ cmd_image_build() {
   local ip; ip="$(ferry_builder_ip)"
   local staging; staging="$(mktemp -d "${TMPDIR:-/tmp}/ferry-build.XXXXXX")"
   # shellcheck disable=SC2064
-  trap "rm -rf '$staging'; trap - RETURN" RETURN
+  trap "rm -rf '$staging'; trap - RETURN EXIT" RETURN
+  # RETURN only fires on a normal return. EXIT also fires when ferry exits, or
+  # is killed by Ctrl-C or a TERM, mid-way -- bash runs it, then dies by the
+  # same signal. The RETURN trap clears both.
+  # shellcheck disable=SC2064
+  trap "rm -rf '$staging'" EXIT
   local layout="$staging/image.tar"
 
   local -a tls=(); while IFS= read -r a; do tls+=("$a"); done < <(ferry_buildctl_tls)
@@ -5730,7 +5740,8 @@ cmd_image_build() {
   # In a subshell: bash has one RETURN trap for the whole shell, so a load run
   # here would replace the trap above with its own, and this function's
   # staging directory (the image tarball) would be left in $TMPDIR by every
-  # build. Each RETURN trap also clears itself, so none outlives its function.
+  # build. Each RETURN trap also clears itself (and the EXIT trap beside it),
+  # so none outlives its function.
   ( cmd_image_load "$layout" ) >/dev/null || { bad "built, but could not load it"; return 1; }
   ok "built and loaded $tag"
   [ -n "$export_path" ] && echo "    tar: $export_path"
@@ -5799,7 +5810,12 @@ cmd_image_load() {
 
   local staging; staging="$(mktemp -d "${TMPDIR:-/tmp}/ferry-load.XXXXXX")"
   # shellcheck disable=SC2064
-  trap "rm -rf '$staging'; trap - RETURN" RETURN
+  trap "rm -rf '$staging'; trap - RETURN EXIT" RETURN
+  # RETURN only fires on a normal return. EXIT also fires when ferry exits, or
+  # is killed by Ctrl-C or a TERM, mid-way -- bash runs it, then dies by the
+  # same signal. The RETURN trap clears both.
+  # shellcheck disable=SC2064
+  trap "rm -rf '$staging'" EXIT
 
   local layout=
   if [ -d "$what" ]; then
