@@ -272,7 +272,7 @@ is "  and each staging directory is removed on exit as well" \
   "$(grep -c "trap \"rm -rf '\$staging'\" EXIT" "$repo/ferry")" \
   "$(grep -c 'trap .* RETURN' "$repo/ferry")"
 contains "a build loads its image in a subshell" \
-  "$(sed -n '/^cmd_image_build()/,/^}/p' "$repo/ferry")" '( cmd_image_load "$layout" )'
+  "$(sed -n '/^cmd_image_build()/,/^}/p' "$repo/ferry")" '( trap '"'exit 143'"' TERM; cmd_image_load "$layout" )'
 # ferry's own cmd_image_build and cmd_image_load, run for real: everything they
 # call outside themselves is stubbed, and TMPDIR is a directory of our own, so
 # whatever they leave behind is there to see.

@@ -5741,8 +5741,10 @@ cmd_image_build() {
   # here would replace the trap above with its own, and this function's
   # staging directory (the image tarball) would be left in $TMPDIR by every
   # build. Each RETURN trap also clears itself (and the EXIT trap beside it),
-  # so none outlives its function.
-  ( cmd_image_load "$layout" ) >/dev/null || { bad "built, but could not load it"; return 1; }
+  # so none outlives its function. The TERM trap is for bash 3.2 (macOS's
+  # /bin/bash), which does not run a subshell's EXIT trap when a TERM kills it:
+  # an exit it does, and 143 is the status the TERM would have left.
+  ( trap 'exit 143' TERM; cmd_image_load "$layout" ) >/dev/null || { bad "built, but could not load it"; return 1; }
   ok "built and loaded $tag"
   [ -n "$export_path" ] && echo "    tar: $export_path"
   echo
