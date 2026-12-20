@@ -1448,11 +1448,14 @@ chmod +x "$img/bin/ferry-registry"
 python3 -c 'import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$img/exec.sock"
 idA="sha256:aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111"
 idB="sha256:bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222"
+# FERRY_TEST_CLASH puts on node1 a different image whose ID starts as idA's.
+idC="sha256:aaaa1111cccc3333cccc3333cccc3333cccc3333cccc3333cccc3333cccc3333"
 image_case() { # script...
   (
     eval "$(sed -n '/^ok()/p; /^bad()/p; /^warn()/p' "$repo/ferry")"
     for fn in ferry_human_bytes ferry_cluster_images ferry_registry_store ferry_image_listing \
-              cmd_image_ls cmd_image_rm ferry_image_names_for ferry_reference_in ferry_normalize_ref; do
+              cmd_image_ls cmd_image_rm ferry_image_id_for ferry_image_names_for ferry_reference_in \
+              ferry_normalize_ref; do
       eval "$(sed -n "/^$fn()/,/^}/p" "$repo/ferry")"
     done
     C_G=; C_R=; C_Y=; C_0=
@@ -1467,10 +1470,13 @@ image_case() { # script...
           else
             printf '%s\t100\t2000\t0\tdefault/web\tdocker.io/library/app:v1\n' "$idA"
             printf '%s\t50\t500\t0\t\tdocker.io/library/only:n1\n' "$idB"
+            [ -z "${FERRY_TEST_CLASH:-}" ] || printf '%s\t10\t10\t0\t\tdocker.io/library/other:1\n' "$idC"
           fi ;;
         *'"op":"rmimage"'*)
           echo "rmimage $1 $2" >> "$FERRY_TEST_LOG"
+          [ "$1" != "${FERRY_TEST_DOWN:-}" ] || return 1
           case "$1:$2" in
+            *:*refused*) printf 'error\trefused:1 is in use by default/web; stop those pods or pass --force\n' ;;
             node1:*bbbb*) printf 'removed\tdeleted docker.io/library/only:n1\nfreed\t500\n' ;;
             *) printf 'error\tnot found: image\n' ;;
           esac ;;
@@ -1499,6 +1505,23 @@ lacks "  without removing it from any node" "$out" "rmimage"
 
 out="$(image_case 'cmd_image_rm -f aaaa1111; echo "rc=$?"; cat "$FERRY_TEST_LOG"' 2>&1)"
 contains "rm -f by ID prefix skips the check" "$out" "rmimage node0"
+
+out="$(image_case 'FERRY_TEST_CLASH=1; cmd_image_rm -f aaaa1111; echo "rc=$?"; cat "$FERRY_TEST_LOG"' 2>&1)"
+contains "rm -f of a prefix two nodes read as different images is refused" "$out" "matches 2 images"
+contains "  and exits 1" "$out" "rc=1"
+lacks "  without asking any node to remove anything" "$out" "rmimage"
+
+out="$(image_case 'cmd_image_rm -f bbbb2222; echo "rc=$?"; cat "$FERRY_TEST_LOG"' 2>&1)"
+contains "rm -f by ID prefix sends the nodes the full ID" "$out" "\"image\":\"$idB\""
+
+out="$(image_case 'FERRY_TEST_DOWN=node1; cmd_image_rm -f gone:1; echo "rc=$?"; cat "$FERRY_TEST_LOG"' 2>&1)"
+contains "rm says so when a node does not answer" "$out" "a node did not answer (node1)"
+contains "  and exits 1" "$out" "rc=1"
+lacks "  and leaves the registry alone, since that node may hold it" "$(grep -v rmimage <<< "$out")" "gone:1 from"
+
+out="$(image_case 'cmd_image_rm -f refused:1; echo "rc=$?"; cat "$FERRY_TEST_LOG"' 2>&1)"
+contains "rm reports a node that refused" "$out" "is in use by default/web"
+lacks "  and does not drop the typed name from the registry" "$(grep -v rmimage <<< "$out")" "refused:1 from"
 
 out="$(image_case 'cmd_image_rm bbbb2222; echo "rc=$?"; cat "$FERRY_TEST_LOG"' 2>&1)"
 contains "rm of an unreferenced image by ID removes it" "$out" "rmimage node1"
