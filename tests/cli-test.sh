@@ -337,6 +337,21 @@ for stage in build load; do
       i=0; while kill -0 -- -"$pid" 2>/dev/null && [ "$i" -lt 100 ]; do sleep 0.05; i=$((i + 1)); done
     ) 2>/dev/null
     left="$(ls "$t")"
+    if [ -n "$left" ]; then  # DIAG
+      echo "DIAG bash: $(command -v bash) $(bash --version | head -1)"
+      echo "DIAG left after 5s: $(sleep 5; ls "$t")"
+      t2="$(mktemp -d "$sandbox/diag.XXXX")"; rm -f "$started"
+      ( set -m
+        TMPDIR="$t2" STOP_IN="$stage" STARTED="$started" \
+          bash -x "$build_harness" "$repo/ferry" "$build_ctx" "$build_layout" > "$sandbox/diag.log" 2>&1 &
+        pid=$!
+        i=0; while [ ! -e "$started" ] && [ "$i" -lt 100 ]; do sleep 0.05; i=$((i + 1)); done
+        ps -o pid,ppid,pgid,stat,command -g "$pid" | sed 's/^/DIAG ps /'
+        kill -"$sig" -- -"$pid" 2>/dev/null; wait "$pid" 2>/dev/null; echo "DIAG harness status $?"
+        sleep 2 ) 2>&1
+      echo "DIAG rerun left: $(ls "$t2")"
+      grep -E 'trap|rm -rf|^\++ (sleep|nc)' "$sandbox/diag.log" | grep -v "^+ eval" | sed 's/^/DIAG log /' | cut -c1-200
+    fi
     if [ ! -e "$started" ]; then bad "  the $stage never started, so SIG$sig was not tried"
     elif [ -z "$left" ]; then ok "  and so does one stopped by SIG$sig in the $stage"
     else bad "  one stopped by SIG$sig in the $stage left: $left"; fi
