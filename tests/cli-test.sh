@@ -273,32 +273,69 @@ is "  and each staging directory is removed on exit as well" \
   "$(grep -c 'trap .* RETURN' "$repo/ferry")"
 contains "a build loads its image in a subshell" \
   "$(sed -n '/^cmd_image_build()/,/^}/p' "$repo/ferry")" '( cmd_image_load "$layout" )'
-# The same shape as cmd_image_build and cmd_image_load, run for real.
-left="$(bash -c '
-  load()  { local s; s="$(mktemp -d "$1/load.XXXX")";  trap "rm -rf '"'"'$s'"'"'; trap - RETURN EXIT" RETURN; :; }
-  build() { local s; s="$(mktemp -d "$1/build.XXXX")"; trap "rm -rf '"'"'$s'"'"'; trap - RETURN EXIT" RETURN; ( load "$1" ) || return 1; :; }
-  t="$(mktemp -d)"; build "$t"; ls "$t"; rm -rf "$t"')"
-if [ -z "$left" ]; then ok "  and that shape removes both directories"
-else bad "  that shape left: $left"; fi
-# And interrupted part-way, as Ctrl-C (INT, to the whole process group) or a
-# kill (TERM) would. set -m runs the job in its own process group with INT not
-# ignored, as a foreground command in a terminal would be.
-for sig in INT TERM; do
-  t="$(mktemp -d "$sandbox/interrupt.XXXX")"
-  ( set -m
-    bash -c '
-      build() { local s; s="$(mktemp -d "$1/build.XXXX")"
-        trap "rm -rf '"'"'$s'"'"'; trap - RETURN EXIT" RETURN; trap "rm -rf '"'"'$s'"'"'" EXIT
-        : > "$1/started"; sleep 30; }
-      build "$1"' _ "$t" &
-    pid=$!
-    i=0; while [ ! -e "$t/started" ] && [ "$i" -lt 100 ]; do sleep 0.05; i=$((i + 1)); done
-    kill -"$sig" -- -"$pid" 2>/dev/null
-    wait "$pid" 2>/dev/null ) 2>/dev/null
-  rm -f "$t/started"
+# ferry's own cmd_image_build and cmd_image_load, run for real: everything they
+# call outside themselves is stubbed, and TMPDIR is a directory of our own, so
+# whatever they leave behind is there to see.
+build_harness="$sandbox/build-harness.sh"
+cat > "$build_harness" <<'HARNESS'
+# usage: build-harness.sh FERRY CONTEXT LAYOUT; TMPDIR is where staging goes,
+# STOP_IN=build|load holds the build there until it is signalled, and
+# $STARTED is touched once it is.
+eval "$(sed -n '/^cmd_image_build()/,/^}/p; /^cmd_image_load()/,/^}/p' "$1")"
+layout_src="$3"
+ok() { :; }; bold() { :; }; warn() { :; }; bad() { echo "bad: $*" >&2; }
+ferry_builder_up() { :; }; ferry_builder_ip() { echo 127.0.0.1; }; ferry_buildctl_tls() { :; }
+load_into_added_nodes() { :; }; machine_registry_add() { :; }
+machine_registry_enabled() { return 1; }; running() { return 1; }
+buildctl() {
+  local a dest=""
+  for a in "$@"; do case "$a" in *dest=*) dest="${a##*dest=}" ;; esac; done
+  if [ "${STOP_IN:-}" = build ]; then : > "$STARTED"; sleep 30; fi
+  tar -cf "$dest" -C "$layout_src" .
+}
+nc() {
+  cat >/dev/null
+  if [ "${STOP_IN:-}" = load ]; then : > "$STARTED"; sleep 30; fi
+  echo '{"images":["demo:dev"]}'
+}
+cmd_image_build -t demo:dev "$2"
+HARNESS
+build_ctx="$sandbox/build-ctx"; build_layout="$sandbox/build-layout"
+mkdir -p "$build_ctx" "$build_layout"
+echo 'FROM scratch' > "$build_ctx/Dockerfile"
+echo '{"imageLayoutVersion":"1.0.0"}' > "$build_layout/oci-layout"
+echo '{"schemaVersion":2,"manifests":[]}' > "$build_layout/index.json"
+# cmd_image_load wants ferry-cri's socket to exist; nc, stubbed, answers for it.
+export FERRY_EXEC_SOCK="$sandbox/exec.sock"
+python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$FERRY_EXEC_SOCK"
+
+t="$(mktemp -d "$sandbox/build.XXXX")"
+if out="$(TMPDIR="$t" bash "$build_harness" "$repo/ferry" "$build_ctx" "$build_layout" 2>&1)"; then
   left="$(ls "$t")"
-  if [ -z "$left" ]; then ok "  and so does one stopped by SIG$sig"
-  else bad "  one stopped by SIG$sig left: $left"; fi
+  if [ -z "$left" ]; then ok "  and ferry's build and load remove both directories"
+  else bad "  ferry's build and load left: $left"; fi
+else
+  bad "  ferry's build and load, stubbed, did not finish: $out"
+fi
+# And interrupted part-way, in the build and in the load, as Ctrl-C (INT, to
+# the whole process group) or a kill (TERM) would. set -m runs the job in its
+# own process group with INT not ignored, as a foreground command in a
+# terminal would be.
+for stage in build load; do
+  for sig in INT TERM; do
+    t="$(mktemp -d "$sandbox/interrupt.XXXX")"; started="$sandbox/started"; rm -f "$started"
+    ( set -m
+      TMPDIR="$t" STOP_IN="$stage" STARTED="$started" \
+        bash "$build_harness" "$repo/ferry" "$build_ctx" "$build_layout" >/dev/null 2>&1 &
+      pid=$!
+      i=0; while [ ! -e "$started" ] && [ "$i" -lt 100 ]; do sleep 0.05; i=$((i + 1)); done
+      kill -"$sig" -- -"$pid" 2>/dev/null
+      wait "$pid" 2>/dev/null ) 2>/dev/null
+    left="$(ls "$t")"
+    if [ ! -e "$started" ]; then bad "  the $stage never started, so SIG$sig was not tried"
+    elif [ -z "$left" ]; then ok "  and so does one stopped by SIG$sig in the $stage"
+    else bad "  one stopped by SIG$sig in the $stage left: $left"; fi
+  done
 done
 echo
 
