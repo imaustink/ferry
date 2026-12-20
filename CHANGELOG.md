@@ -75,6 +75,16 @@ From v1.0.0, what may and may not change between releases is in
   startup for what older versions left. A sweep waits for pulls and loads in
   progress, since an import reuses blobs already in the store.
 
+- **`ferry image build` no longer leaves the image in `$TMPDIR`.** Each build
+  that loaded its image left a `ferry-build.*` directory holding the image
+  tarball, because the load replaced the build's clean-up with its own. They
+  are never removed, so on a Mac that builds often they add up: 61 GB on one.
+  Run with bash 4 or later, which is what `#!/usr/bin/env bash` finds once
+  Homebrew's bash is installed; macOS's own bash 3.2 did not leak. A build or
+  load stopped with Ctrl-C, or killed, now removes its staging directory too,
+  under any bash. To clear the ones already there:
+  `rm -rf "${TMPDIR:-/tmp}"/ferry-build.*` while no build is running.
+
 - **Pods on shared nodes reach pods on other nodes from their own address.**
   A machine's bridge masqueraded everything outside its own `/24`, so a
   connection to a pod on another node arrived from the node's address.
