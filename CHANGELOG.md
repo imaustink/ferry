@@ -18,6 +18,26 @@ From v1.0.0, what may and may not change between releases is in
   back disk no image needs, and `-a` removes every image nothing in the cluster
   references. Both check with the API server first, so an image that a pod on a
   machine uses is kept.
+- **Machines' images are listed and removed too.** `ferry image ls` adds what
+  each machine's kubelet reports, and `rm` and `prune` reach into the machines'
+  containerd, from a short-lived pod on each machine that runs its own `ctr`.
+  Machines now hold most images, and nothing could remove them short of
+  deleting the machine.
+- **`ferry image tag`, `ferry image save` and `ferry image pull`.** `tag` names
+  an image again on every node and in `ferry-registry`; `save -o x.tar` writes
+  an OCI archive for `ferry image load`, `docker load` or `skopeo`; `pull`
+  fetches onto every node before a pod asks.
+- **`ferry image cache`** shows the builder's cache, and `cache prune [-a]`
+  clears it. Before, only `ferry image build --stop`, which also removes the
+  builder, could.
+- **`ferry system df` and `ferry system prune`.** One cluster's disk was 43 GB
+  of registry, 41 of unpacked images, 16 of pod data and 10 of machine disks,
+  and only the images had a command. `df` shows each, with what pruning would
+  free. `prune` clears what needs no decision, and `-a` also every image the
+  cluster does not reference and all build cache.
+- **`ferry profile prune`** removes the profiles with no cluster left in them:
+  purged, never started, or registered with nothing on disk. Their numbers go
+  back to the register, which runs out in the fifties.
 
 ### Changed
 
