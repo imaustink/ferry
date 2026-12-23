@@ -4,7 +4,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -282,5 +284,69 @@ func TestRemoveFromAnEmptyStoreIsNothing(t *testing.T) {
 	removed, err := remove(t.TempDir(), []string{"app:dev"})
 	if err != nil || len(removed) != 0 {
 		t.Fatalf("removed = %v, err = %v", removed, err)
+	}
+}
+
+func TestDfReportsWhatPruneWouldFree(t *testing.T) {
+	store := t.TempDir()
+	for _, name := range []string{"app:a", "quay.io/x/other:1"} {
+		src, _ := layout(t, name, name)
+		if _, err := add(store, src); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before, err := usageOf(store, []string{"quay.io/x/other:1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before.Images != 2 || before.Unreferenced != 1 {
+		t.Fatalf("usage = %+v", before)
+	}
+	if before.Reclaimable <= 0 || before.Reclaimable >= before.Total {
+		t.Fatalf("reclaimable %d of %d", before.Reclaimable, before.Total)
+	}
+	if _, err := prune(store, []string{"quay.io/x/other:1"}); err != nil {
+		t.Fatal(err)
+	}
+	after, err := usageOf(store, []string{"quay.io/x/other:1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Total != before.Total-before.Reclaimable || after.Reclaimable != 0 {
+		t.Fatalf("after prune %+v, before %+v", after, before)
+	}
+}
+
+func TestDfOfNoStoreIsNothing(t *testing.T) {
+	u, err := usageOf(t.TempDir(), nil)
+	if err != nil || u != (storeUsage{}) {
+		t.Fatalf("usage = %+v, %v", u, err)
+	}
+}
+
+func TestTagAddsANameForTheSameImage(t *testing.T) {
+	store := t.TempDir()
+	app, appDigest := layout(t, "app:dev", "app")
+	old, oldDigest := layout(t, "app:prod", "old")
+	for _, src := range []string{app, old} {
+		if _, err := add(store, src); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tag(store, "app:dev", "app:prod"); err != nil {
+		t.Fatal(err)
+	}
+	d, ok, err := lookup(store, "docker.io/library/app:prod")
+	if err != nil || !ok || d.Digest != appDigest {
+		t.Fatalf("app:prod = %v %v %v, want %s", d.Digest, ok, err, appDigest)
+	}
+	if _, ok, _ := lookup(store, "docker.io/library/app:dev"); !ok {
+		t.Error("the source name went")
+	}
+	if _, err := os.Stat(blobPath(store, oldDigest)); err == nil {
+		t.Error("the image app:prod used to name is still on disk")
+	}
+	if err := tag(store, "never:loaded", "x:1"); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("tag of a missing image: %v", err)
 	}
 }

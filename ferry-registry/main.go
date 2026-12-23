@@ -36,6 +36,8 @@
 //	ferry-registry list  --store DIR
 //	ferry-registry rm    --store DIR NAME...
 //	ferry-registry prune --store DIR < names-to-keep
+//	ferry-registry df    --store DIR < names-to-keep
+//	ferry-registry tag   --store DIR SRC DST
 package main
 
 import (
@@ -158,6 +160,28 @@ func main() {
 			fmt.Fprintln(os.Stderr, "ferry-registry:", err)
 			os.Exit(1)
 		}
+	case "df":
+		// The same names prune takes; what pruning with them would free.
+		data, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "ferry-registry:", err)
+			os.Exit(1)
+		}
+		u, err := usageOf(*store, strings.Fields(string(data)))
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "ferry-registry:", err)
+			os.Exit(1)
+		}
+		fmt.Printf("images\t%d\nunreferenced\t%d\ntotal\t%d\nreclaimable\t%d\n",
+			u.Images, u.Unreferenced, u.Total, u.Reclaimable)
+	case "tag":
+		if flags.NArg() != 2 {
+			usage()
+		}
+		if err := tag(*store, flags.Arg(0), flags.Arg(1)); err != nil {
+			fmt.Fprintln(os.Stderr, "ferry-registry:", err)
+			os.Exit(1)
+		}
 	case "list":
 		list, err := names(*store)
 		if err != nil {
@@ -179,6 +203,8 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "       ferry-registry list  --store DIR")
 	fmt.Fprintln(os.Stderr, "       ferry-registry rm    --store DIR NAME...")
 	fmt.Fprintln(os.Stderr, "       ferry-registry prune --store DIR < names-to-keep")
+	fmt.Fprintln(os.Stderr, "       ferry-registry df    --store DIR < names-to-keep")
+	fmt.Fprintln(os.Stderr, "       ferry-registry tag   --store DIR SRC DST")
 	os.Exit(2)
 }
 
