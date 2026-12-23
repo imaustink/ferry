@@ -34,6 +34,8 @@
 //	ferry-registry add   --store DIR LAYOUT
 //	ferry-registry import --store DIR CRI-STATE-DIR
 //	ferry-registry list  --store DIR
+//	ferry-registry rm    --store DIR NAME...
+//	ferry-registry prune --store DIR < names-to-keep
 package main
 
 import (
@@ -41,6 +43,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -127,6 +130,34 @@ func main() {
 			fmt.Fprintln(os.Stderr, "ferry-registry:", err)
 			os.Exit(1)
 		}
+	case "rm":
+		if flags.NArg() == 0 {
+			usage()
+		}
+		removed, err := remove(*store, flags.Args())
+		for _, name := range removed {
+			fmt.Println(name)
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "ferry-registry:", err)
+			os.Exit(1)
+		}
+	case "prune":
+		// The names to keep, one a line on stdin: there can be more of them
+		// than fit on a command line.
+		data, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "ferry-registry:", err)
+			os.Exit(1)
+		}
+		removed, err := prune(*store, strings.Fields(string(data)))
+		for _, name := range removed {
+			fmt.Println(name)
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "ferry-registry:", err)
+			os.Exit(1)
+		}
 	case "list":
 		list, err := names(*store)
 		if err != nil {
@@ -146,6 +177,8 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "       ferry-registry add   --store DIR LAYOUT")
 	fmt.Fprintln(os.Stderr, "       ferry-registry import --store DIR CRI-STATE-DIR")
 	fmt.Fprintln(os.Stderr, "       ferry-registry list  --store DIR")
+	fmt.Fprintln(os.Stderr, "       ferry-registry rm    --store DIR NAME...")
+	fmt.Fprintln(os.Stderr, "       ferry-registry prune --store DIR < names-to-keep")
 	os.Exit(2)
 }
 

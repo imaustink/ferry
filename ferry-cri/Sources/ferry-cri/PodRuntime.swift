@@ -2755,6 +2755,8 @@ actor PodRuntime {
         guard !directory.isEmpty else {
             throw RuntimeFailure.invalid("no directory to load from")
         }
+        await beginImageWrite()
+        defer { endImageWrite() }
         let platform = NodeLayout.platform
         // Trimmed to this node's platform first; see ImageLayout.swift for the
         // `docker save` archive that made this necessary.
@@ -2829,6 +2831,10 @@ actor PodRuntime {
         }
         if restored > 0 { print("    images    \(restored) restored from the image store") }
         sweepImageDisks()
+        // Blobs an older ferry-cri left behind: it never collected them, so
+        // every image the kubelet removed and every rebuild of a tag stayed in
+        // content/ for good (4.8 GiB of 12.3 on one cluster).
+        scheduleBlobSweep()
     }
 
     /// Removes every unpacked root filesystem that no image in the store
@@ -2842,13 +2848,15 @@ actor PodRuntime {
     /// -- measured at 29 of them, 15 GiB, on a Mac with 32 images. A disk is
     /// only ever reached through rootfsCache, so one it does not name is
     /// garbage: nothing can clone it.
-    private func sweepImageDisks() {
+    @discardableResult
+    private func sweepImageDisks() -> (removed: Int, freed: UInt64) {
         let live = Set(rootfsCache.values.map(\.source))
         let fm = FileManager.default
         var freed: UInt64 = 0
         var removed = 0
         func remove(_ path: String) {
-            let size = ((try? fm.attributesOfItem(atPath: path))?[.size] as? UInt64) ?? 0
+            // What the disk gets back: a file's blocks, once its last link goes.
+            let size = Self.linkCount(path) == 1 ? Self.allocatedBytes(path) : 0
             if (try? fm.removeItem(atPath: path)) != nil {
                 freed += size
                 removed += 1
@@ -2877,8 +2885,9 @@ actor PodRuntime {
             remove(path)
         }
         if removed > 0 {
-            print("    images    \(removed) unused root filesystems removed (\(freed / 1_048_576) MiB apparent)")
+            print("    images    \(removed) unused root filesystems removed (\(freed / 1_048_576) MiB)")
         }
+        return (removed, freed)
     }
 
     /// The snapshots in a snapshot directory that no node links to, and the
@@ -2923,6 +2932,8 @@ actor PodRuntime {
     }
 
     func pullImage(_ reference: String) async throws -> String {
+        await beginImageWrite()
+        defer { endImageWrite() }
         let platform = NodeLayout.platform
         // The registry is asked for the fully qualified name; every cache is
         // keyed by both that and whatever the manifest actually said, so a pod
@@ -3038,16 +3049,34 @@ actor PodRuntime {
     /// Gives back this node's disk for an image no name here resolves to any
     /// more, and the snapshot behind it once no node links to it. Safe while a
     /// pod runs from it: its VM holds the file open.
-    private func releaseDisk(_ source: String) {
+    @discardableResult
+    private func releaseDisk(_ source: String) -> UInt64 {
         Self.releaseDisk(source, snapshots: snapshots.path)
     }
 
-    static func releaseDisk(_ source: String, snapshots: URL) {
+    /// Returns the bytes actually given back to the disk: a file's blocks count
+    /// only when its last link goes. A node's link to a snapshot another node
+    /// still links frees nothing, and `ferry image rm` should not say it did.
+    @discardableResult
+    static func releaseDisk(_ source: String, snapshots: URL) -> UInt64 {
         let fm = FileManager.default
+        var freed: UInt64 = 0
+        if linkCount(source) == 1 { freed += allocatedBytes(source) }
         try? fm.removeItem(atPath: source)
         let shared = snapshots.appending(component: (source as NSString).lastPathComponent)
             .path(percentEncoded: false)
-        if linkCount(shared) == 1 { try? fm.removeItem(atPath: shared) }
+        if linkCount(shared) == 1 {
+            let size = allocatedBytes(shared)
+            if (try? fm.removeItem(atPath: shared)) != nil { freed += size }
+        }
+        return freed
+    }
+
+    /// Blocks on disk, not length: every image disk is a sparse file whose
+    /// length is its capacity.
+    static func allocatedBytes(_ path: String) -> UInt64 {
+        var st = stat()
+        return stat(path, &st) == 0 ? UInt64(st.st_blocks) * 512 : 0
     }
 
     static func linkCount(_ path: String) -> UInt64? {
@@ -3120,6 +3149,7 @@ actor PodRuntime {
                     pulledImages.removeValue(forKey: key)
                 }
                 releaseDisk(stale.source)
+                scheduleBlobSweep()
             }
         }
         // The digest is now `identity` above, so it is a key on every path
@@ -3219,7 +3249,8 @@ actor PodRuntime {
     /// goes, and the disk is actually given back. And out of the store as
     /// well: the store is read back at startup, so an image left in it would
     /// return after a restart as though it had never been removed.
-    func removeImage(_ reference: String) async {
+    @discardableResult
+    func removeImage(_ reference: String) async -> UInt64 {
         let direct = Set([reference, ImageReference.normalize(reference)])
         // The rootfs identifies the image; the names are aliases for it. If the
         // reference does not resolve to one, there is nothing to be coherent
@@ -3230,7 +3261,7 @@ actor PodRuntime {
                 rootfsCache.removeValue(forKey: key)
                 imageConfigs.removeValue(forKey: key)
             }
-            return
+            return 0
         }
 
         // Every name this image is known by, found by its ID. Not "everything
@@ -3252,9 +3283,210 @@ actor PodRuntime {
         // pod is running from it: the pod's VM attached the file when it was
         // made and holds it open, so removing the path does not take the disk
         // away from it.
+        // The store's blobs are shared between images, so they are collected
+        // by a sweep rather than here. The kubelet's image GC removes images
+        // in a burst, and one sweep after it is enough.
+        scheduleBlobSweep()
         if !rootfsCache.values.contains(where: { $0.source == mount.source }) {
-            releaseDisk(mount.source)
+            return releaseDisk(mount.source)
         }
+        return 0
+    }
+
+    // MARK: - Image housekeeping: `ferry image ls`, `rm` and `prune`
+
+    /// Pulls and loads in progress. Containerization's import reuses a blob
+    /// the content store already has, and commits the image that references
+    /// it only at the end -- so a blob sweep in between would see that blob as
+    /// unreferenced, delete it, and leave the new image pointing at nothing.
+    /// A sweep waits for this to reach zero, and holds new writes off while it
+    /// runs. An actor makes the check and the change one step.
+    private var imageWrites = 0
+    private var blobSweepRunning = false
+    private var blobSweepScheduled = false
+
+    private func beginImageWrite() async {
+        while blobSweepRunning { try? await Task.sleep(for: .milliseconds(50)) }
+        imageWrites += 1
+    }
+
+    private func endImageWrite() { imageWrites -= 1 }
+
+    /// Deletes every blob in the content store that no image references, and
+    /// returns the bytes freed. The store's own GC, which ferry-cri used to
+    /// leave off: removing an image (by the kubelet or by `ferry image rm`)
+    /// and replacing a tag both orphan blobs, and nothing collected them.
+    func sweepBlobs() async -> UInt64 {
+        while blobSweepRunning { try? await Task.sleep(for: .milliseconds(50)) }
+        blobSweepRunning = true
+        defer { blobSweepRunning = false }
+        while imageWrites > 0 { try? await Task.sleep(for: .milliseconds(50)) }
+        return await collectOrphanedBlobs()
+    }
+
+    /// The sweep itself. The caller holds blobSweepRunning with no write in
+    /// flight.
+    private func collectOrphanedBlobs() async -> UInt64 {
+        do {
+            return try await store.cleanUpOrphanedBlobs().freed
+        } catch {
+            print("    images    blob sweep failed: \(error)")
+            return 0
+        }
+    }
+
+    /// A sweep now if nothing is writing to the store, for `ferry image rm`
+    /// and `prune` to report what they freed. Never waits: with a pull or a
+    /// load in flight -- a multi-GB one can take minutes -- the command would
+    /// hang on it, and hold the kubelet's next pull off while it did. Then the
+    /// scheduled sweep collects the blobs instead, and this returns 0. The
+    /// check and the claim have no await between them, so on the actor a
+    /// write cannot begin in between.
+    func sweepBlobsIfIdle() async -> UInt64 {
+        guard imageWrites == 0, !blobSweepRunning else {
+            scheduleBlobSweep()
+            return 0
+        }
+        blobSweepRunning = true
+        defer { blobSweepRunning = false }
+        return await collectOrphanedBlobs()
+    }
+
+    /// One sweep a minute after the first reason for one, however many came
+    /// in between: the kubelet's GC removes images in a burst.
+    private func scheduleBlobSweep() {
+        guard !blobSweepScheduled else { return }
+        blobSweepScheduled = true
+        Task {
+            try? await Task.sleep(for: .seconds(60))
+            await self.runScheduledBlobSweep()
+        }
+    }
+
+    private func runScheduledBlobSweep() async {
+        blobSweepScheduled = false
+        let freed = await sweepBlobs()
+        if freed > 0 { print("    images    \(freed / 1_048_576) MiB of unused image blobs removed") }
+    }
+
+    /// The names an image answers to, normalized and without its digest key.
+    private func tags(of id: String) -> [String] {
+        Set(pulledImages.filter { $0.value.id == id && !$0.key.hasPrefix("sha256:") }
+            .map { ImageReference.normalize($0.key) }).sorted()
+    }
+
+    /// The pods with a container from this image, as namespace/name. Exited
+    /// containers count while their pod is still here: the kubelet restarts
+    /// them from the same image.
+    private func users(of id: String) -> [String] {
+        let names = Set(tags(of: id))
+        let pods = containers.values.filter { record in
+            sandboxes[record.sandboxID] != nil
+                && (record.imageRef == id || names.contains(ImageReference.normalize(record.image)))
+        }.map { record -> String in
+            let ns = record.labels["io.kubernetes.pod.namespace"] ?? ""
+            let pod = record.labels["io.kubernetes.pod.name"] ?? record.sandboxID
+            return ns.isEmpty ? pod : "\(ns)/\(pod)"
+        }
+        return Set(pods).sorted()
+    }
+
+    private func loadedNames() -> Set<String> {
+        let path = config.stateDir.appending(component: "loaded-images")
+        return Set(((try? String(contentsOf: path, encoding: .utf8)) ?? "")
+            .split(separator: "\n").map(String.init))
+    }
+
+    /// Resolves what a person typed -- a name, a short name, a full ID or the
+    /// start of one, as `docker rmi` takes -- to an image ID.
+    private func resolveImageID(_ reference: String) throws -> String {
+        if let entry = pulledImages[reference] ?? pulledImages[ImageReference.normalize(reference)] {
+            return entry.id
+        }
+        let hex = reference.hasPrefix("sha256:") ? String(reference.dropFirst(7)) : reference
+        if hex.count >= 4, hex.allSatisfy(\.isHexDigit) {
+            let ids = Set(pulledImages.values.map(\.id)).filter { $0.dropFirst(7).hasPrefix(hex) }
+            if ids.count == 1 { return ids.first! }
+            if ids.count > 1 { throw RuntimeFailure.invalid("\(reference) matches \(ids.count) images; give more of the ID") }
+        }
+        throw RuntimeFailure.notFound("image \(reference)")
+    }
+
+    /// One line per image for `ferry image ls`, tab separated, so the shell
+    /// can format it without a JSON parser:
+    ///   id  size  disk  loaded(0|1)  users(comma)  tags(comma)
+    /// size is the compressed content, as the kubelet and a registry report
+    /// it; disk is this node's unpacked root filesystem, in blocks.
+    func imageListing() -> [String] {
+        let loaded = loadedNames()
+        var seen = Set<String>()
+        var lines: [String] = []
+        for entry in pulledImages.values where seen.insert(entry.id).inserted {
+            let names = tags(of: entry.id)
+            let disk = (rootfsCache[entry.id] ?? names.lazy.compactMap { self.rootfsCache[$0] }.first)
+                .map { Self.allocatedBytes($0.source) } ?? 0
+            let isLoaded = names.contains(where: loaded.contains) ? 1 : 0
+            lines.append([entry.id, "\(entry.size)", "\(disk)", "\(isLoaded)",
+                          users(of: entry.id).joined(separator: ","),
+                          names.joined(separator: ",")].joined(separator: "\t"))
+        }
+        return lines.sorted { $0.split(separator: "\t").last ?? "" < $1.split(separator: "\t").last ?? "" }
+    }
+
+    /// `ferry image rm`. A name that is one of several an image answers to is
+    /// untagged, as `docker rmi` does; the last name, or an ID, removes the
+    /// image. An image a pod is using is refused unless forced, since a pod
+    /// restarting from a removed loaded image has nowhere to pull it from.
+    func removeImageForUser(_ reference: String, force: Bool) async throws -> (removed: [String], freed: UInt64) {
+        let id = try resolveImageID(reference)
+        let names = tags(of: id)
+        let target = ImageReference.normalize(reference)
+        let isName = names.contains(target)
+
+        if isName && names.count > 1 {
+            let keys = pulledImages.keys.filter { !$0.hasPrefix("sha256:") && ImageReference.normalize($0) == target }
+            for key in keys {
+                pulledImages.removeValue(forKey: key)
+                rootfsCache.removeValue(forKey: key)
+                imageConfigs.removeValue(forKey: key)
+                try? await store.delete(reference: key, performCleanup: false)
+            }
+            let remaining = pulledImages.filter { $0.value.id == id }.map(\.key)
+            for key in remaining { pulledImages[key]?.repoTags = remaining.filter { !$0.hasPrefix("sha256:") }.sorted() }
+            recordLoaded(adding: [], removing: [target])
+            return (["untagged \(target)"], 0)
+        }
+
+        let pods = users(of: id)
+        if !pods.isEmpty && !force {
+            throw RuntimeFailure.invalid(
+                "\(names.first ?? id) is in use by \(pods.joined(separator: ", ")); stop those pods or pass --force")
+        }
+        var freed = await removeImage(id)
+        recordLoaded(adding: [], removing: names)
+        freed += await sweepBlobsIfIdle()
+        return (names.isEmpty ? ["deleted \(id)"] : names.map { "deleted \($0)" }, freed)
+    }
+
+    /// `ferry image prune`: images with no name left (all, without -a), or
+    /// every image nothing uses (-a): no pod on this node, and no name in
+    /// keep, which is what the rest of the cluster references. Then the blobs
+    /// and root filesystems nothing references.
+    func pruneImages(all: Bool, keep: [String]) async -> (removed: [String], freed: UInt64) {
+        let kept = Set(keep.map(ImageReference.normalize))
+        var removed: [String] = []
+        var freed: UInt64 = 0
+        for id in Set(pulledImages.values.map(\.id)) {
+            let names = tags(of: id)
+            guard users(of: id).isEmpty, !names.contains(where: kept.contains), !kept.contains(id),
+                  all || names.isEmpty else { continue }
+            freed += await removeImage(id)
+            recordLoaded(adding: [], removing: names)
+            removed += names.isEmpty ? ["deleted \(id)"] : names.map { "deleted \($0)" }
+        }
+        freed += sweepImageDisks().freed
+        freed += await sweepBlobsIfIdle()
+        return (removed.sorted(), freed)
     }
 
     /// Stops every pod and releases every address. Without this the vmnet
