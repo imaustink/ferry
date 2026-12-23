@@ -31,7 +31,10 @@ struct ExecHeader: Decodable {
     var tty: Bool?
     var stdin: Bool?
     /// "loadimage": an OCI layout directory to take images from.
+    /// "saveimage": the empty directory to write one to.
     var path: String?
+    /// "tagimage": the new name for "image".
+    var target: String?
     /// "rmimage": the image to remove, by name or ID; "force" removes it even
     /// while a pod uses it. "pruneimages": "all" takes every unused image, not
     /// only the ones with no name left.
@@ -304,8 +307,12 @@ final class ExecServer: @unchecked Sendable {
         //   images      one line per image (PodRuntime.imageListing)
         //   rmimage     "removed\t<what>" lines, then "freed\t<bytes>"
         //   pruneimages the same
+        //   tagimage    "tagged\t<new name>"
+        //   saveimage   "saved\t<name>" for each name written to "path"
+        //   pullimage   "pulled\t<image id>"
         // and "error\t<message>" in place of the rest when it fails.
-        if header.op == "images" || header.op == "rmimage" || header.op == "pruneimages" {
+        let imageOps: Set<String> = ["images", "rmimage", "pruneimages", "tagimage", "saveimage", "pullimage"]
+        if let op = header.op, imageOps.contains(op) {
             var lines: [String]
             switch header.op {
             case "images":
@@ -315,6 +322,24 @@ final class ExecServer: @unchecked Sendable {
                     let (removed, freed) = try await runtime.removeImageForUser(
                         header.image ?? "", force: header.force ?? false)
                     lines = removed.map { "removed\t\($0)" } + ["freed\t\(freed)"]
+                } catch {
+                    lines = ["error\t\(error)"]
+                }
+            case "tagimage":
+                do {
+                    lines = ["tagged\t" + (try await runtime.tagImage(header.image ?? "", as: header.target ?? ""))]
+                } catch {
+                    lines = ["error\t\(error)"]
+                }
+            case "saveimage":
+                do {
+                    lines = try await runtime.saveImage(header.image ?? "", to: header.path ?? "").map { "saved\t\($0)" }
+                } catch {
+                    lines = ["error\t\(error)"]
+                }
+            case "pullimage":
+                do {
+                    lines = ["pulled\t" + (try await runtime.pullImage(header.image ?? ""))]
                 } catch {
                     lines = ["error\t\(error)"]
                 }
