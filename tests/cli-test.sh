@@ -259,6 +259,16 @@ contains "and ferry build builds the registry" \
 contains "  in a step ferry build runs" "$(sed -n '/^cmd_build()/,/^}/p' "$repo/ferry")" 'ferry_build_steps ferry-cri go'
 echo
 
+printf '\033[1m%s\033[0m\n' "a machine starts its first pod without pulling the sandbox image"
+# The node image baked the sandbox as sandbox-pin:local, containerd looked
+# for registry.k8s.io/pause:3.10.2, and every machine pulled it anyway.
+sandbox_build="$(sed -n '/^SANDBOX_IMAGE=/,/sandbox-image.tar/p' "$repo/experiments/18-node-image/build.sh")"
+contains "the baked copy is tagged with the pinned name" "$sandbox_build" '-t "$SANDBOX_IMAGE"'
+contains "  which is read from the containerd config the node ships" "$sandbox_build" 'files/containerd-config.toml'
+contains "and the guest imports that tar into containerd's k8s.io namespace" \
+  "$(cat "$repo/experiments/18-node-image/init.sh")" 'ctr -n k8s.io images import /opt/ferry/sandbox-image.tar'
+echo
+
 printf '\033[1m%s\033[0m\n' "an image build leaves nothing in \$TMPDIR"
 # Every 'ferry image build' that loaded its image left a ferry-build.* directory
 # holding the image tarball: cmd_image_load's RETURN trap replaced the build's,
