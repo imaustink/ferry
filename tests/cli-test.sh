@@ -1461,7 +1461,7 @@ idP="sha256:9999999999999999999999999999999999999999999999999999999999999999"
 image_case() { # script...
   (
     eval "$(sed -n '/^ok()/p; /^bad()/p; /^warn()/p' "$repo/ferry")"
-    for fn in ferry_human_bytes ferry_cluster_images ferry_registry_store ferry_image_listing \
+    for fn in ferry_human_bytes ferry_cluster_images ferry_ref_forms ferry_registry_store ferry_image_listing \
               cmd_image_ls cmd_image_rm ferry_image_id_for ferry_image_names_for ferry_reference_in \
               ferry_normalize_ref ferry_machines_rm ferry_machine_select_rm ferry_machine_select_prune \
               ferry_machine_images ferry_machine_may_hold ferry_image_ls_machines cmd_image_prune \
@@ -1509,7 +1509,7 @@ image_case() { # script...
           esac ;;
       esac
     }
-    ferry_cluster_images() { printf '%s\n' "${FERRY_TEST_REFS-docker.io/library/app:v2}"; }
+    ferry_cluster_images() { printf '%s\n' "${FERRY_TEST_REFS-docker.io/library/app:v2}" | ferry_ref_forms; }
     # Machines: FERRY_TEST_MACHINES names them, and every one answers ctr
     # with the listing below. kube answers nothing, so the kubelet's image
     # list rules no machine out.
@@ -1584,6 +1584,10 @@ out="$(image_case 'kubectl() { case "$*" in *replicasets*) printf "0\told:1\n2\t
   eval "$(sed -n "/^ferry_cluster_images()/,/^}/p" "$repo/ferry")"; ferry_cluster_images' 2>&1)"
 is "the cluster's images count ReplicaSets that want pods, not old revisions" \
   "$(printf '%s' "$out" | tr '\n' ' ')" "init:1 new:1 pod:1"
+out="$(image_case 'kubectl() { case "$*" in *replicasets*) ;; *) echo "pod:1 reg.io:5000/ns/app:v1@sha256:abc" ;; esac; }
+  eval "$(sed -n "/^ferry_cluster_images()/,/^}/p" "$repo/ferry")"; ferry_cluster_images' 2>&1)"
+is "the cluster's images give name:tag@digest also as name:tag and as name@digest, which is all a machine keeps" \
+  "$(printf '%s' "$out" | tr '\n' ' ')" "pod:1 reg.io:5000/ns/app:v1 reg.io:5000/ns/app:v1@sha256:abc reg.io:5000/ns/app@sha256:abc"
 echo
 
 printf '\033[1m%s\033[0m\n' "machines' images are reached from a pod on each machine"
@@ -1645,6 +1649,10 @@ prune_sel() { image_case "ferry_machine_select_prune $1 $(printf '%q' "$2") $(pr
 is "prune on a machine takes images with no tag" "$(prune_sel 0 '')" "sha256:aaaa1111cccc3333cccc3333cccc3333cccc3333cccc3333cccc3333cccc3333 "
 is "prune -a takes every image the cluster does not reference, never the sandbox" \
   "$(prune_sel 1 docker.io/library/app:v2)" "docker.io/library/only:m1 sha256:aaaa1111cccc3333cccc3333cccc3333cccc3333cccc3333cccc3333cccc3333 "
+pinned="$(image_case 'printf "%s\n" "quay.io/x/dangling:v1@'"$idC"'" | ferry_ref_forms | while read -r r; do ferry_normalize_ref "$r"; done')"
+is "prune on a machine keeps an image a pod pins as name:tag@digest, which the machine holds as name@digest" \
+  "$(prune_sel 0 "$pinned")" ""
+lacks "  and so does prune -a" "$(prune_sel 1 "$pinned")" "sha256:aaaa1111cccc"
 
 out="$(image_case 'FERRY_TEST_MACHINES=m1; FERRY_TEST_REFS=; cmd_image_rm only:m1; echo "rc=$?"; cat "$FERRY_TEST_LOG"' 2>&1)"
 contains "rm reaches an image only a machine has" "$out" "ctr m1 images rm --sync docker.io/library/only:m1 docker.io/library/only@$idD sha256:cfd4cfd4"
@@ -1669,11 +1677,18 @@ contains "rm -f by ID removes it from the machine anyway" "$out" "ctr m1 images 
 out="$(image_case 'FERRY_TEST_MACHINES=m1; FERRY_TEST_REFS="only@'"$idD"'"; cmd_image_rm only:m1; echo "rc=$?"; cat "$FERRY_TEST_LOG"' 2>&1)"
 contains "rm of a machine's last tag is refused when a pod pins the image by digest" "$out" "as docker.io/library/only@$idD"
 lacks "  and removes nothing there" "$out" "images rm"
+out="$(image_case 'FERRY_TEST_MACHINES=m1; FERRY_TEST_REFS="only:m1@'"$idD"'"; cmd_image_rm dddd4444; echo "rc=$?"; cat "$FERRY_TEST_LOG"' 2>&1)"
+contains "rm by ID on a machine is refused when a pod pins the image as name:tag@digest" "$out" "referenced in the cluster"
+contains "  and exits 1" "$out" "rc=1"
+lacks "  and removes nothing there" "$out" "images rm"
 
 out="$(image_case 'FERRY_TEST_MACHINES=m1; FERRY_TEST_REFS=docker.io/library/app:v1; cmd_image_prune -a -f; cat "$FERRY_TEST_LOG"' 2>&1)"
 contains "prune -a reaches machines" "$out" "removed docker.io/library/only:m1 (machine m1)"
 lacks "  and keeps what the cluster references there" "$(grep 'images rm' <<< "$out")" "app:v1"
 lacks "  and the sandbox image" "$(grep 'images rm' <<< "$out")" "pause"
+out="$(image_case 'FERRY_TEST_MACHINES=m1; FERRY_TEST_MACHINE_DOWN=m1; FERRY_TEST_REFS=; cmd_image_prune -a -f; echo "rc=$?"' 2>&1)"
+contains "prune says when a machine cannot be asked" "$out" "could not list the images on machine m1"
+contains "  and exits 1" "$out" "rc=1"
 echo
 
 printf '\033[1m%s\033[0m\n' "ferry image tag, save and pull"

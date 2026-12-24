@@ -5967,14 +5967,22 @@ ferry_cluster_images() {
   sets="$(KUBECONFIG="$FERRY_HOME/admin.conf" kubectl get replicasets -A \
       -o jsonpath='{range .items[*]}{.spec.replicas}{"\t"}{..image}{"\n"}{end}' 2>/dev/null)" || return 1
   out="$out $(printf '%s\n' "$sets" | awk -F'\t' '$1 == "" || $1 > 0 { print $2 }')"
-  local ref
-  for ref in $out; do
+  printf '%s\n' $out | ferry_ref_forms | sort -u
+}
+
+# Each reference on stdin, and for name:tag@digest also the forms a store may
+# keep it under: name:tag, and name@digest, which is all containerd's CRI
+# records on a machine when it pulls that form.
+ferry_ref_forms() {
+  local ref base
+  while IFS= read -r ref; do
+    [ -n "$ref" ] || continue
     echo "$ref"
     case "$ref" in
-      *@*) local base="${ref%%@*}"
-           case "${base##*/}" in *:*) echo "$base" ;; esac ;;
+      *@*) base="${ref%%@*}"
+           case "${base##*/}" in *:*) echo "$base"; echo "${base%:*}@${ref#*@}" ;; esac ;;
     esac
-  done | sort -u
+  done
 }
 
 # The registry's store, if this cluster has one with anything in it.
@@ -6379,11 +6387,11 @@ cmd_image_prune() {
   done < <(ferry_node_sockets)
 
   # Machines, from inside each one; see ferry_machine_ctr.
-  local node listing pick normalized="" machine_removed=0
+  local node listing pick normalized="" machine_removed=0 status=0
   while IFS= read -r ref; do [ -n "$ref" ] && normalized+="$(ferry_normalize_ref "$ref")"$'\n'; done <<< "$keep"
   while IFS= read -r node; do
     [ -n "$node" ] || continue
-    listing="$(ferry_machine_images "$node" 2>/dev/null)" || { warn "could not list the images on machine $node"; continue; }
+    listing="$(ferry_machine_images "$node" 2>/dev/null)" || { bad "could not list the images on machine $node"; status=1; continue; }
     pick="$(ferry_machine_select_prune "$([ -n "$all" ] && echo 1 || echo 0)" "$normalized" "$listing")"
     [ -n "$pick" ] || continue
     local -a mrefs=(); local label
@@ -6393,7 +6401,7 @@ cmd_image_prune() {
         ok "removed $label (machine $node)"; machine_removed=$((machine_removed + 1))
       done < <(cut -f1 <<< "$pick" | sort -u)
     else
-      bad "could not prune machine $node"
+      bad "could not prune machine $node"; status=1
     fi
   done < <(ferry_machine_nodes)
   removed=$((removed + machine_removed))
@@ -6412,6 +6420,7 @@ cmd_image_prune() {
 
   echo "  $removed removed, $(ferry_human_bytes "$freed") freed"
   [ -n "$all" ] || echo "  'ferry image prune -a' also removes images nothing in the cluster uses"
+  return "$status"
 }
 
 # --- images on machines -------------------------------------------------------
