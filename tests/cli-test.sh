@@ -1446,7 +1446,7 @@ cat > "$img/bin/ferry-registry" <<'SH'
 cmd="$1"; shift 3
 case "$cmd" in
   rm) for n in "$@"; do echo "$n" >> "$FERRY_TEST_LOG"; echo "$n"; done ;;
-  tag) echo "registry tag $*" >> "$FERRY_TEST_LOG" ;;
+  tag) echo "registry tag $*" >> "$FERRY_TEST_LOG"; [ -z "${FERRY_TEST_REG_NOTAG:-}" ] || exit 1 ;;
   *) echo "registry $cmd $*" >> "$FERRY_TEST_LOG" ;;
 esac
 SH
@@ -1596,6 +1596,37 @@ ctrpod="$(sed -n '/^ferry_machine_ctr()/,/^}/p' "$repo/ferry")"
 contains "  ctr runs through the machine's own loader" "$ctrpod" "/host/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1"
 contains "  against the machine's containerd, in the CRI's namespace" "$ctrpod" "/host/run/containerd/containerd.sock"
 contains "  pinned to the machine" "$ctrpod" 'nodeName: $node'
+ctr_case() { # ready phase -- runs ferry_machine_ctr against a stub kube, then prints its log
+  (
+    log="$sandbox/ctr-kube.log"; : > "$log"
+    FERRY_MACHINE_SANDBOX_IMAGE=pause; FERRY_MACHINE_POD_START_TIMEOUT=0; FERRY_MACHINE_POD_RUN_TIMEOUT=0
+    t_ready="$1" t_phase="$2"
+    kube() {
+      echo "kube $*" >> "$log"
+      case "$*" in
+        "get node "*) printf "%s" "$t_ready" ;;
+        create*) cat >/dev/null; echo pod/ferry-ctr-x ;;
+        *"get pod"*"phase"*) printf "%s" "$t_phase" ;;
+      esac
+    }
+    sleep() { :; }
+    eval "$ctrpod"
+    ferry_machine_ctr m1 images ls; echo "rc=$?"; cat "$log"
+  )
+}
+out="$(ctr_case False Pending)"
+contains "the helper pod is not made on a machine that is not Ready" "$out" "machine m1 is not ready"
+contains "  which fails" "$out" "rc=1"
+lacks "  at once, without a pod" "$out" "kube create"
+out="$(ctr_case True Pending)"
+contains "a helper pod that does not start is given up on" "$out" "did not start in 0s"
+contains "  which fails" "$out" "rc=1"
+contains "  and deleted without waiting on a kubelet that may not answer" "$out" "delete pod ferry-ctr-x --grace-period=0 --force"
+out="$(ctr_case True Running)"
+contains "a helper pod that does not finish is given up on" "$out" "did not finish in 0s"
+out="$(ctr_case True Succeeded)"
+contains "a helper pod that finishes succeeds" "$out" "rc=0"
+lacks "  and is deleted the usual way" "$out" "--force"
 
 listing="$(printf '%s\t%s\t%s\n' \
   docker.io/library/app:v1 "$idA" 0  docker.io/library/app:v2 "$idA" 0 \
@@ -1626,6 +1657,19 @@ contains "  and exits 1" "$out" "rc=1"
 lacks "  and leaves ferry-registry alone" "$out" "from ferry-registry"
 out="$(image_case 'FERRY_TEST_MACHINES=m1; cmd_image_rm -f aaaa1111; cat "$FERRY_TEST_LOG"' 2>&1)"
 contains "rm by ID reaches machines by the same ID" "$out" "ctr m1 images rm --sync docker.io/library/app:v1 docker.io/library/app@$idA sha256:cfa1cfa1"
+out="$(image_case 'FERRY_TEST_MACHINES=m1; FERRY_TEST_REFS=docker.io/library/only:m1; cmd_image_rm dddd4444; echo "rc=$?"; cat "$FERRY_TEST_LOG"' 2>&1)"
+contains "rm by ID of an image only a machine has checks the cluster by its names there" "$out" \
+  "dddd4444 is referenced in the cluster as docker.io/library/only:m1; delete what uses it first, or pass -f (machine m1)"
+contains "  and exits 1" "$out" "rc=1"
+lacks "  without removing it from the machine" "$out" "images rm"
+lacks "  or from ferry-registry" "$out" "from ferry-registry"
+lacks "  and does not call it missing" "$out" "no such image"
+out="$(image_case 'FERRY_TEST_MACHINES=m1; FERRY_TEST_REFS=docker.io/library/only:m1; cmd_image_rm -f dddd4444; cat "$FERRY_TEST_LOG"' 2>&1)"
+contains "rm -f by ID removes it from the machine anyway" "$out" "ctr m1 images rm --sync docker.io/library/only:m1"
+out="$(image_case 'FERRY_TEST_MACHINES=m1; FERRY_TEST_REFS="only@'"$idD"'"; cmd_image_rm only:m1; echo "rc=$?"; cat "$FERRY_TEST_LOG"' 2>&1)"
+contains "rm of a machine's last tag is refused when a pod pins the image by digest" "$out" "as docker.io/library/only@$idD"
+lacks "  and removes nothing there" "$out" "images rm"
+
 out="$(image_case 'FERRY_TEST_MACHINES=m1; FERRY_TEST_REFS=docker.io/library/app:v1; cmd_image_prune -a -f; cat "$FERRY_TEST_LOG"' 2>&1)"
 contains "prune -a reaches machines" "$out" "removed docker.io/library/only:m1 (machine m1)"
 lacks "  and keeps what the cluster references there" "$(grep 'images rm' <<< "$out")" "app:v1"
@@ -1638,6 +1682,10 @@ contains "tag asks every node" "$out" "tagimage node1"
 contains "  and ferry-registry, for machines" "$out" "registry tag app:v1 app:prod"
 contains "  and says what it tagged" "$out" "tagged docker.io/library/app:prod"
 contains "  and succeeds where one node has it" "$out" "rc=0"
+out="$(image_case 'export FERRY_TEST_REG_NOTAG=1; cmd_image_tag app:v1 app:prod; echo "rc=$?"; cat "$FERRY_TEST_LOG"' 2>&1)"
+contains "tag drops an older target from ferry-registry when the registry lacks the source" "$out" "removed the older app:prod from ferry-registry"
+contains "  and says machines do not get it" "$out" "ferry-registry does not hold app:v1"
+contains "  and still tags the nodes" "$out" "tagged docker.io/library/app:prod"
 out="$(image_case 'rm -f "$REGISTRY_DIR/index.json"; cmd_image_tag nope:1 x:1; echo "rc=$?"' 2>&1)"
 contains "tag of an image nowhere fails" "$out" "no such image: nope:1"
 contains "  with 1" "$out" "rc=1"
@@ -1652,10 +1700,22 @@ is "  leaving nothing in \$TMPDIR" "$(ls "${TMPDIR:-/tmp}" | grep -c '^ferry-sav
 out="$(image_case 'cmd_image_save -o "$img/out/x.tar" nope:1; echo "rc=$?"; ls "$img/out"' 2>&1)"
 contains "save of an image no node has fails" "$out" "no such image on this Mac's nodes: nope:1"
 lacks "  and writes nothing" "$out" "x.tar"
+is "save -o - keeps its errors out of the archive" "$(image_case 'cmd_image_save -o - nope:1' 2>/dev/null)" ""
 
 out="$(image_case 'cmd_image_pull busybox:1.36; echo "rc=$?"; cat "$FERRY_TEST_LOG"' 2>&1)"
 contains "pull pulls on every node" "$out" 'pullimage node1 {"op":"pullimage","image":"busybox:1.36"}'
 contains "  and says so" "$out" "pulled busybox:1.36"
+
+out="$( (
+  set -u
+  eval "$(sed -n '/^ok()/p; /^bad()/p' "$repo/ferry")"; C_G=; C_R=; C_0=
+  eval "$(sed -n '/^cmd_image_cache()/,/^}/p' "$repo/ferry")"
+  ferry_builder_answers() { :; }
+  ferry_buildctl() { echo "buildctl $*" >&2; echo "Total: 1.5GB"; }
+  cmd_image_cache prune; echo "rc=$?"
+) 2>&1)"
+contains "cache prune with no flags runs under set -u" "$out" "build cache pruned, 1.5GB freed"
+lacks "  with no unbound array" "$out" "unbound"
 echo
 
 printf '\033[1m%s\033[0m\n' "ferry profile prune removes only profiles with no cluster"

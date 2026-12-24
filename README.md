@@ -214,7 +214,9 @@ revisions, kept for rollback, do not count). Both ask the API server what is
 referenced, and refuse when it does not answer, so neither removes an image a
 machine is still running.
 
-`ferry image tag a b` names an image again everywhere it is kept, `ferry image
+`ferry image tag a b` names an image again on every node, and in ferry-registry
+when that holds `a` (machines pull from it; otherwise an older `b` there is
+removed and ferry says machines do not get it), `ferry image
 save -o x.tar x` writes an OCI archive any of `ferry image load`, `docker load`
 and `skopeo` reads, and `ferry image pull x` pulls onto every node before a pod
 asks. `ferry image cache` shows the builder's cache and `ferry image cache
