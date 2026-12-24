@@ -68,6 +68,13 @@ From v1.0.0, what may and may not change between releases is in
 
 ### Fixed
 
+- **Machines use the pause image they ship with.** The node image baked the
+  sandbox image in as `sandbox-pin:local`, and containerd looks it up as
+  `registry.k8s.io/pause:3.10.2`, so the baked copy went unused and every
+  machine pulled pause from the registry before its first pod. It is now
+  stored under the name containerd is configured with. Takes effect when the
+  node image is rebuilt (`experiments/18-node-image/build.sh`).
+
 - **Image blobs are collected.** ferry-cri never ran its image store's blob
   garbage collection, so every image the kubelet removed and every rebuild of a
   tag left its layers in `content/` (4.8 GiB of 12.3 on one cluster).

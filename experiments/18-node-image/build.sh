@@ -72,9 +72,14 @@ echo "==> sandbox image $SANDBOX_IMAGE"
 # (init.sh, `ctr images import`), not a pod on this dev cluster; --export
 # writes the OCI-layout tar ctr autodetects and imports same as a
 # docker-save tar.
+#
+# Tagged with the pinned name itself. ctr import names the image after the
+# tar's io.containerd.image.name, which is this tag, and containerd looks the
+# sandbox up by the name in its config: under any other name the baked copy
+# sits in the store unused and the first pod still pulls from the registry.
 sandbox_ctx="$(mktemp -d "${TMPDIR:-/tmp}/ferry-sandbox-pull.XXXXXX")"
 printf 'FROM %s\n' "$SANDBOX_IMAGE" > "$sandbox_ctx/Dockerfile"
-"$FERRY" image build -f "$sandbox_ctx/Dockerfile" -t sandbox-pin:local \
+"$FERRY" image build -f "$sandbox_ctx/Dockerfile" -t "$SANDBOX_IMAGE" \
   --export stage/sandbox-image.tar --no-load --quiet "$sandbox_ctx"
 rm -rf "$sandbox_ctx"
 
