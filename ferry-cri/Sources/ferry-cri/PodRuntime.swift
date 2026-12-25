@@ -3468,6 +3468,77 @@ actor PodRuntime {
         return (names.isEmpty ? ["deleted \(id)"] : names.map { "deleted \($0)" }, freed)
     }
 
+    /// A name this image has in the store itself, which is what the store's
+    /// own calls take: the keys here are that and its normalized form, and an
+    /// image loaded as `app:v1` is in the store under that, not under
+    /// `docker.io/library/app:v1`. The name asked for first, when it is one.
+    private func storeReference(for id: String, preferring reference: String) async -> String? {
+        let keys = pulledImages.filter { $0.value.id == id && !$0.key.hasPrefix("sha256:") }.map(\.key)
+        let wanted = ImageReference.normalize(reference)
+        let ordered = keys.filter { $0 == reference || ImageReference.normalize($0) == wanted }.sorted()
+            + keys.filter { ImageReference.normalize($0) != wanted }.sorted()
+        for key in ordered where ((try? await store.getOrNil(reference: key)) ?? nil) != nil {
+            return key
+        }
+        return nil
+    }
+
+    /// `ferry image tag`: a second name for an image this node has, replacing
+    /// whatever that name meant before, the way `docker tag` does. Returns
+    /// the new name, normalized. A loaded image's new name is a loaded one
+    /// too, so ferry-registry serves it.
+    func tagImage(_ source: String, as target: String) async throws -> String {
+        let id = try resolveImageID(source)
+        guard let existing = await storeReference(for: id, preferring: source) else {
+            throw RuntimeFailure.notFound("image \(source) has no name in the store to tag from")
+        }
+        let canonical = ImageReference.normalize(target)
+        await beginImageWrite()
+        defer { endImageWrite() }
+        let image: Containerization.Image
+        do {
+            image = try await store.tag(existing: existing, new: canonical)
+        } catch {
+            throw RuntimeFailure.invalid("could not tag \(source) as \(target): \(error)")
+        }
+        let wasLoaded = !loadedNames().isDisjoint(with: tags(of: id))
+        _ = try await cache(image, as: Set([target, canonical]), canonical: canonical,
+                            platform: NodeLayout.platform)
+        let names = pulledImages.filter { $0.value.id == id }.map(\.key)
+        for key in names { pulledImages[key]?.repoTags = names.filter { !$0.hasPrefix("sha256:") }.sorted() }
+        recordLoaded(adding: wasLoaded ? [canonical] : [], removing: wasLoaded ? [] : [canonical])
+        return canonical
+    }
+
+    /// `ferry image save`: the image as an OCI layout in directory, for this
+    /// node's platform. A name saves that name; an ID every name it has.
+    func saveImage(_ reference: String, to directory: String) async throws -> [String] {
+        guard !directory.isEmpty else { throw RuntimeFailure.invalid("no directory to save to") }
+        let id = try resolveImageID(reference)
+        let target = ImageReference.normalize(reference)
+        var references: [String] = []
+        if tags(of: id).contains(target), let key = await storeReference(for: id, preferring: reference) {
+            references = [key]
+        } else {
+            for name in tags(of: id) {
+                if let key = await storeReference(for: id, preferring: name),
+                   ImageReference.normalize(key) == name {
+                    references.append(key)
+                }
+            }
+        }
+        guard !references.isEmpty else {
+            throw RuntimeFailure.notFound("image \(reference) has no name in the store to save")
+        }
+        do {
+            try await store.save(references: references, out: URL(filePath: directory),
+                                 platform: NodeLayout.platform)
+        } catch {
+            throw RuntimeFailure.invalid("could not save \(reference): \(error)")
+        }
+        return references.map(ImageReference.normalize)
+    }
+
     /// `ferry image prune`: images with no name left (all, without -a), or
     /// every image nothing uses (-a): no pod on this node, and no name in
     /// keep, which is what the rest of the cluster references. Then the blobs

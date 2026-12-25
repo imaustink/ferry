@@ -1442,7 +1442,13 @@ echo '{}' > "$img/registry/index.json"
 cat > "$img/bin/ferry-registry" <<'SH'
 #!/bin/sh
 # rm --store DIR NAME...: record and echo the names back as removed.
-shift 3; for n in "$@"; do echo "$n" >> "$FERRY_TEST_LOG"; echo "$n"; done
+# tag --store DIR SRC DST: record it.
+cmd="$1"; shift 3
+case "$cmd" in
+  rm) for n in "$@"; do echo "$n" >> "$FERRY_TEST_LOG"; echo "$n"; done ;;
+  tag) echo "registry tag $*" >> "$FERRY_TEST_LOG"; [ -z "${FERRY_TEST_REG_NOTAG:-}" ] || exit 1 ;;
+  *) echo "registry $cmd $*" >> "$FERRY_TEST_LOG" ;;
+esac
 SH
 chmod +x "$img/bin/ferry-registry"
 python3 -c 'import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$img/exec.sock"
@@ -1450,12 +1456,16 @@ idA="sha256:aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111"
 idB="sha256:bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222"
 # FERRY_TEST_CLASH puts on node1 a different image whose ID starts as idA's.
 idC="sha256:aaaa1111cccc3333cccc3333cccc3333cccc3333cccc3333cccc3333cccc3333"
+idD="sha256:dddd4444dddd4444dddd4444dddd4444dddd4444dddd4444dddd4444dddd4444"
+idP="sha256:9999999999999999999999999999999999999999999999999999999999999999"
 image_case() { # script...
   (
     eval "$(sed -n '/^ok()/p; /^bad()/p; /^warn()/p' "$repo/ferry")"
-    for fn in ferry_human_bytes ferry_cluster_images ferry_registry_store ferry_image_listing \
+    for fn in ferry_human_bytes ferry_cluster_images ferry_ref_forms ferry_registry_store ferry_image_listing \
               cmd_image_ls cmd_image_rm ferry_image_id_for ferry_image_names_for ferry_reference_in \
-              ferry_normalize_ref; do
+              ferry_normalize_ref ferry_machines_rm ferry_machine_select_rm ferry_machine_select_prune \
+              ferry_machine_images ferry_machine_may_hold ferry_image_ls_machines cmd_image_prune \
+              cmd_image_tag cmd_image_save cmd_image_pull; do
       eval "$(sed -n "/^$fn()/,/^}/p" "$repo/ferry")"
     done
     C_G=; C_R=; C_Y=; C_0=
@@ -1472,6 +1482,23 @@ image_case() { # script...
             printf '%s\t50\t500\t0\t\tdocker.io/library/only:n1\n' "$idB"
             [ -z "${FERRY_TEST_CLASH:-}" ] || printf '%s\t10\t10\t0\t\tdocker.io/library/other:1\n' "$idC"
           fi ;;
+        *'"op":"tagimage"'*)
+          echo "tagimage $1 $2" >> "$FERRY_TEST_LOG"
+          case "$1:$2" in
+            node0:*'"image":"app:v1"'*) printf 'tagged\tdocker.io/library/app:prod\n' ;;
+            *) printf 'error\tnot found: image\n' ;;
+          esac ;;
+        *'"op":"saveimage"'*)
+          echo "saveimage $1 $2" >> "$FERRY_TEST_LOG"
+          local path; path="$(printf '%s' "$2" | sed -n 's/.*"path":"\([^"]*\)".*/\1/p')"
+          case "$1:$2" in
+            node1:*only:n1*) mkdir -p "$path/blobs/sha256"; echo '{}' > "$path/oci-layout"; echo '{}' > "$path/index.json"
+                             printf 'saved\tdocker.io/library/only:n1\n' ;;
+            *) printf 'error\tnot found: image\n' ;;
+          esac ;;
+        *'"op":"pullimage"'*)
+          echo "pullimage $1 $2" >> "$FERRY_TEST_LOG"; printf 'pulled\t%s\n' "$idB" ;;
+        *'"op":"pruneimages"'*) printf 'freed\t0\n' ;;
         *'"op":"rmimage"'*)
           echo "rmimage $1 $2" >> "$FERRY_TEST_LOG"
           [ "$1" != "${FERRY_TEST_DOWN:-}" ] || return 1
@@ -1482,7 +1509,27 @@ image_case() { # script...
           esac ;;
       esac
     }
-    ferry_cluster_images() { printf '%s\n' "${FERRY_TEST_REFS-docker.io/library/app:v2}"; }
+    ferry_cluster_images() { printf '%s\n' "${FERRY_TEST_REFS-docker.io/library/app:v2}" | ferry_ref_forms; }
+    # Machines: FERRY_TEST_MACHINES names them, and every one answers ctr
+    # with the listing below. kube answers nothing, so the kubelet's image
+    # list rules no machine out.
+    kube() { return 1; }
+    ferry_machine_nodes() { [ -z "${FERRY_TEST_MACHINES:-}" ] || printf '%s\n' $FERRY_TEST_MACHINES; }
+    ferry_machine_ctr() { # node images ls|rm ...
+      echo "ctr $*" >> "$FERRY_TEST_LOG"
+      [ "$1" != "${FERRY_TEST_MACHINE_DOWN:-}" ] || return 1
+      case "$3" in
+        ls) printf '%s\n' \
+          "REF TYPE DIGEST SIZE PLATFORMS LABELS" \
+          "docker.io/library/app:v1 application/vnd.oci.image.index.v1+json $idA 1.2 MiB linux/arm64 io.cri-containerd.image=managed" \
+          "docker.io/library/app@$idA application/vnd.oci.image.index.v1+json $idA 1.2 MiB linux/arm64 io.cri-containerd.image=managed" \
+          "sha256:cfa1cfa1 application/vnd.oci.image.index.v1+json $idA 1.2 MiB linux/arm64 io.cri-containerd.image=managed" \
+          "docker.io/library/only:m1 application/vnd.oci.image.index.v1+json $idD 3 MiB linux/arm64 io.cri-containerd.image=managed" \
+          "docker.io/library/only@$idD application/vnd.oci.image.index.v1+json $idD 3 MiB linux/arm64 io.cri-containerd.image=managed" \
+          "sha256:cfd4cfd4 application/vnd.oci.image.index.v1+json $idD 3 MiB linux/arm64 io.cri-containerd.image=managed" \
+          "registry.k8s.io/pause:3.10.2 application/vnd.oci.image.index.v1+json $idP 300 KiB linux/arm64 io.cri-containerd.image=managed,io.cri-containerd.pinned=pinned" ;;
+      esac
+    }
     eval "$*"
   )
 }
@@ -1537,6 +1584,174 @@ out="$(image_case 'kubectl() { case "$*" in *replicasets*) printf "0\told:1\n2\t
   eval "$(sed -n "/^ferry_cluster_images()/,/^}/p" "$repo/ferry")"; ferry_cluster_images' 2>&1)"
 is "the cluster's images count ReplicaSets that want pods, not old revisions" \
   "$(printf '%s' "$out" | tr '\n' ' ')" "init:1 new:1 pod:1"
+out="$(image_case 'kubectl() { case "$*" in *replicasets*) ;; *) echo "pod:1 reg.io:5000/ns/app:v1@sha256:abc" ;; esac; }
+  eval "$(sed -n "/^ferry_cluster_images()/,/^}/p" "$repo/ferry")"; ferry_cluster_images' 2>&1)"
+is "the cluster's images give name:tag@digest also as name:tag and as name@digest, which is all a machine keeps" \
+  "$(printf '%s' "$out" | tr '\n' ' ')" "pod:1 reg.io:5000/ns/app:v1 reg.io:5000/ns/app:v1@sha256:abc reg.io:5000/ns/app@sha256:abc"
+echo
+
+printf '\033[1m%s\033[0m\n' "machines' images are reached from a pod on each machine"
+# The pod's image is the sandbox image every machine imports at boot, and that
+# is pinned in the machine's containerd config; the two must be the same.
+contains "the helper pod's image is the machine's sandbox image" \
+  "$(cat "$repo/experiments/18-node-image/files/containerd-config.toml")" \
+  "sandbox = '$(sed -n 's/^FERRY_MACHINE_SANDBOX_IMAGE="\${FERRY_MACHINE_SANDBOX_IMAGE:-\(.*\)}"$/\1/p' "$repo/ferry")'"
+ctrpod="$(sed -n '/^ferry_machine_ctr()/,/^}/p' "$repo/ferry")"
+contains "  ctr runs through the machine's own loader" "$ctrpod" "/host/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1"
+contains "  against the machine's containerd, in the CRI's namespace" "$ctrpod" "/host/run/containerd/containerd.sock"
+contains "  pinned to the machine" "$ctrpod" 'nodeName: $node'
+ctr_case() { # ready phase -- runs ferry_machine_ctr against a stub kube, then prints its log
+  (
+    log="$sandbox/ctr-kube.log"; : > "$log"
+    FERRY_MACHINE_SANDBOX_IMAGE=pause; FERRY_MACHINE_POD_START_TIMEOUT=0; FERRY_MACHINE_POD_RUN_TIMEOUT=0
+    t_ready="$1" t_phase="$2"
+    kube() {
+      echo "kube $*" >> "$log"
+      case "$*" in
+        "get node "*) printf "%s" "$t_ready" ;;
+        create*) cat >/dev/null; echo pod/ferry-ctr-x ;;
+        *"get pod"*"phase"*) printf "%s" "$t_phase" ;;
+      esac
+    }
+    sleep() { :; }
+    eval "$ctrpod"
+    ferry_machine_ctr m1 images ls; echo "rc=$?"; cat "$log"
+  )
+}
+out="$(ctr_case False Pending)"
+contains "the helper pod is not made on a machine that is not Ready" "$out" "machine m1 is not ready"
+contains "  which fails" "$out" "rc=1"
+lacks "  at once, without a pod" "$out" "kube create"
+out="$(ctr_case True Pending)"
+contains "a helper pod that does not start is given up on" "$out" "did not start in 0s"
+contains "  which fails" "$out" "rc=1"
+contains "  and deleted without waiting on a kubelet that may not answer" "$out" "delete pod ferry-ctr-x --grace-period=0 --force"
+out="$(ctr_case True Running)"
+contains "a helper pod that does not finish is given up on" "$out" "did not finish in 0s"
+out="$(ctr_case True Succeeded)"
+contains "a helper pod that finishes succeeds" "$out" "rc=0"
+lacks "  and is deleted the usual way" "$out" "--force"
+
+listing="$(printf '%s\t%s\t%s\n' \
+  docker.io/library/app:v1 "$idA" 0  docker.io/library/app:v2 "$idA" 0 \
+  "docker.io/library/app@$idA" "$idA" 0  sha256:cfa1 "$idA" 0 \
+  docker.io/library/only:m1 "$idD" 0  "docker.io/library/only@$idD" "$idD" 0 \
+  "quay.io/x/dangling@$idC" "$idC" 0  registry.k8s.io/pause:3.10.2 "$idP" 1)"
+sel() { image_case "ferry_machine_select_rm $(printf '%q ' "$@") $(printf '%q' "$listing")"; }
+is "rm of one of two tags on a machine takes that tag alone" "$(sel docker.io/library/app:v1 '')" "docker.io/library/app:v1"
+is "rm of the last tag takes every record of the image" \
+  "$(sel docker.io/library/only:m1 '' | tr '\n' ' ')" "docker.io/library/only:m1 docker.io/library/only@$idD "
+is "rm by ID takes every record of the image" "$(sel '' aaaa1111aaaa | grep -c .)" "4"
+contains "rm of a prefix two images share is refused" "$(sel '' aaaa1111)" "matches 2 images"
+contains "rm of the sandbox image is refused" "$(sel registry.k8s.io/pause:3.10.2 '')" "sandbox image"
+is "rm of what a machine does not have takes nothing" "$(sel docker.io/library/nope:1 '')" ""
+prune_sel() { image_case "ferry_machine_select_prune $1 $(printf '%q' "$2") $(printf '%q' "$listing")" | cut -f1 | sort -u | tr '\n' ' '; }
+is "prune on a machine takes images with no tag" "$(prune_sel 0 '')" "sha256:aaaa1111cccc3333cccc3333cccc3333cccc3333cccc3333cccc3333cccc3333 "
+is "prune -a takes every image the cluster does not reference, never the sandbox" \
+  "$(prune_sel 1 docker.io/library/app:v2)" "docker.io/library/only:m1 sha256:aaaa1111cccc3333cccc3333cccc3333cccc3333cccc3333cccc3333cccc3333 "
+pinned="$(image_case 'printf "%s\n" "quay.io/x/dangling:v1@'"$idC"'" | ferry_ref_forms | while read -r r; do ferry_normalize_ref "$r"; done')"
+is "prune on a machine keeps an image a pod pins as name:tag@digest, which the machine holds as name@digest" \
+  "$(prune_sel 0 "$pinned")" ""
+lacks "  and so does prune -a" "$(prune_sel 1 "$pinned")" "sha256:aaaa1111cccc"
+
+out="$(image_case 'FERRY_TEST_MACHINES=m1; FERRY_TEST_REFS=; cmd_image_rm only:m1; echo "rc=$?"; cat "$FERRY_TEST_LOG"' 2>&1)"
+contains "rm reaches an image only a machine has" "$out" "ctr m1 images rm --sync docker.io/library/only:m1 docker.io/library/only@$idD sha256:cfd4cfd4"
+contains "  says so" "$out" "removed docker.io/library/only:m1 (machine m1)"
+contains "  and drops the name from ferry-registry, which machines pull from" "$out" "removed docker.io/library/only:m1 from ferry-registry"
+contains "  and succeeds" "$out" "rc=0"
+out="$(image_case 'FERRY_TEST_MACHINES=m1; FERRY_TEST_MACHINE_DOWN=m1; FERRY_TEST_REFS=; cmd_image_rm only:m1; echo "rc=$?"; cat "$FERRY_TEST_LOG"' 2>&1)"
+contains "rm says when a machine cannot be asked" "$out" "could not list the images on machine m1"
+contains "  and exits 1" "$out" "rc=1"
+lacks "  and leaves ferry-registry alone" "$out" "from ferry-registry"
+out="$(image_case 'FERRY_TEST_MACHINES=m1; cmd_image_rm -f aaaa1111; cat "$FERRY_TEST_LOG"' 2>&1)"
+contains "rm by ID reaches machines by the same ID" "$out" "ctr m1 images rm --sync docker.io/library/app:v1 docker.io/library/app@$idA sha256:cfa1cfa1"
+out="$(image_case 'FERRY_TEST_MACHINES=m1; FERRY_TEST_REFS=docker.io/library/only:m1; cmd_image_rm dddd4444; echo "rc=$?"; cat "$FERRY_TEST_LOG"' 2>&1)"
+contains "rm by ID of an image only a machine has checks the cluster by its names there" "$out" \
+  "dddd4444 is referenced in the cluster as docker.io/library/only:m1; delete what uses it first, or pass -f (machine m1)"
+contains "  and exits 1" "$out" "rc=1"
+lacks "  without removing it from the machine" "$out" "images rm"
+lacks "  or from ferry-registry" "$out" "from ferry-registry"
+lacks "  and does not call it missing" "$out" "no such image"
+out="$(image_case 'FERRY_TEST_MACHINES=m1; FERRY_TEST_REFS=docker.io/library/only:m1; cmd_image_rm -f dddd4444; cat "$FERRY_TEST_LOG"' 2>&1)"
+contains "rm -f by ID removes it from the machine anyway" "$out" "ctr m1 images rm --sync docker.io/library/only:m1"
+out="$(image_case 'FERRY_TEST_MACHINES=m1; FERRY_TEST_REFS="only@'"$idD"'"; cmd_image_rm only:m1; echo "rc=$?"; cat "$FERRY_TEST_LOG"' 2>&1)"
+contains "rm of a machine's last tag is refused when a pod pins the image by digest" "$out" "as docker.io/library/only@$idD"
+lacks "  and removes nothing there" "$out" "images rm"
+out="$(image_case 'FERRY_TEST_MACHINES=m1; FERRY_TEST_REFS="only:m1@'"$idD"'"; cmd_image_rm dddd4444; echo "rc=$?"; cat "$FERRY_TEST_LOG"' 2>&1)"
+contains "rm by ID on a machine is refused when a pod pins the image as name:tag@digest" "$out" "referenced in the cluster"
+contains "  and exits 1" "$out" "rc=1"
+lacks "  and removes nothing there" "$out" "images rm"
+
+out="$(image_case 'FERRY_TEST_MACHINES=m1; FERRY_TEST_REFS=docker.io/library/app:v1; cmd_image_prune -a -f; cat "$FERRY_TEST_LOG"' 2>&1)"
+contains "prune -a reaches machines" "$out" "removed docker.io/library/only:m1 (machine m1)"
+lacks "  and keeps what the cluster references there" "$(grep 'images rm' <<< "$out")" "app:v1"
+lacks "  and the sandbox image" "$(grep 'images rm' <<< "$out")" "pause"
+out="$(image_case 'FERRY_TEST_MACHINES=m1; FERRY_TEST_MACHINE_DOWN=m1; FERRY_TEST_REFS=; cmd_image_prune -a -f; echo "rc=$?"' 2>&1)"
+contains "prune says when a machine cannot be asked" "$out" "could not list the images on machine m1"
+contains "  and exits 1" "$out" "rc=1"
+echo
+
+printf '\033[1m%s\033[0m\n' "ferry image tag, save and pull"
+out="$(image_case 'cmd_image_tag app:v1 app:prod; echo "rc=$?"; cat "$FERRY_TEST_LOG"' 2>&1)"
+contains "tag asks every node" "$out" "tagimage node1"
+contains "  and ferry-registry, for machines" "$out" "registry tag app:v1 app:prod"
+contains "  and says what it tagged" "$out" "tagged docker.io/library/app:prod"
+contains "  and succeeds where one node has it" "$out" "rc=0"
+out="$(image_case 'export FERRY_TEST_REG_NOTAG=1; cmd_image_tag app:v1 app:prod; echo "rc=$?"; cat "$FERRY_TEST_LOG"' 2>&1)"
+contains "tag drops an older target from ferry-registry when the registry lacks the source" "$out" "removed the older app:prod from ferry-registry"
+contains "  and says machines do not get it" "$out" "ferry-registry does not hold app:v1"
+contains "  and still tags the nodes" "$out" "tagged docker.io/library/app:prod"
+out="$(image_case 'rm -f "$REGISTRY_DIR/index.json"; cmd_image_tag nope:1 x:1; echo "rc=$?"' 2>&1)"
+contains "tag of an image nowhere fails" "$out" "no such image: nope:1"
+contains "  with 1" "$out" "rc=1"
+out="$(image_case 'cmd_image_tag app:v1 "bad name"; echo "rc=$?"' 2>&1)"
+contains "tag refuses a target that is not a name" "$out" "rc=2"
+
+out="$(image_case 'cmd_image_save -o "$img/out/only.tar" only:n1; echo "rc=$?"; tar -tf "$img/out/only.tar"' 2>&1)"
+contains "save asks the nodes until one has it" "$out" "saved docker.io/library/only:n1"
+contains "  and writes an OCI archive" "$out" "./index.json"
+contains "  and succeeds" "$out" "rc=0"
+is "  leaving nothing in \$TMPDIR" "$(ls "${TMPDIR:-/tmp}" | grep -c '^ferry-save\.' || true)" "0"
+out="$(image_case 'cmd_image_save -o "$img/out/x.tar" nope:1; echo "rc=$?"; ls "$img/out"' 2>&1)"
+contains "save of an image no node has fails" "$out" "no such image on this Mac's nodes: nope:1"
+lacks "  and writes nothing" "$out" "x.tar"
+is "save -o - keeps its errors out of the archive" "$(image_case 'cmd_image_save -o - nope:1' 2>/dev/null)" ""
+
+out="$(image_case 'cmd_image_pull busybox:1.36; echo "rc=$?"; cat "$FERRY_TEST_LOG"' 2>&1)"
+contains "pull pulls on every node" "$out" 'pullimage node1 {"op":"pullimage","image":"busybox:1.36"}'
+contains "  and says so" "$out" "pulled busybox:1.36"
+
+out="$( (
+  set -u
+  eval "$(sed -n '/^ok()/p; /^bad()/p' "$repo/ferry")"; C_G=; C_R=; C_0=
+  eval "$(sed -n '/^cmd_image_cache()/,/^}/p' "$repo/ferry")"
+  ferry_builder_answers() { :; }
+  ferry_buildctl() { echo "buildctl $*" >&2; echo "Total: 1.5GB"; }
+  cmd_image_cache prune; echo "rc=$?"
+) 2>&1)"
+contains "cache prune with no flags runs under set -u" "$out" "build cache pruned, 1.5GB freed"
+lacks "  with no unbound array" "$out" "unbound"
+echo
+
+printf '\033[1m%s\033[0m\n' "ferry profile prune removes only profiles with no cluster"
+home="$sandbox/home"; mkdir -p "$home/.ferry-live/etcd" "$home/.ferry-gone" "$home/.ferry-blank" "$home/.ferry-me"
+: > "$home/.ferry-gone/admin.conf"
+printf '1 live\n2 gone\n3 blank\n4 ghost\n5 me\n' > "$sandbox/profiles"
+out="$(
+  eval "$(sed -n '/^ok()/p; /^bad()/p; /^warn()/p' "$repo/ferry")"
+  for fn in ferry_profile_status ferry_profile_prunable cmd_profile_prune; do
+    eval "$(sed -n "/^$fn()/,/^}/p" "$repo/ferry")"
+  done
+  HOME="$home"; FERRY_PROFILES="$sandbox/profiles"; PROFILE=me
+  cmd_profile_rm() { echo "profile rm $*"; }
+  cmd_profile_prune < /dev/null; echo "--"; cmd_profile_prune --yes
+)"
+contains "it lists a purged profile" "$out" "gone"
+contains "  one never started" "$out" "blank"
+contains "  and a register entry with nothing on disk" "$out" "ghost"
+lacks "  not a stopped cluster" "$(grep -v '^profile rm' <<< "$out")" "live"
+contains "without --yes and no terminal, it removes nothing" "$(sed -n '1,/^--$/p' <<< "$out")" "Nothing removed"
+is "with --yes it removes those, and not this profile" "$(grep '^profile rm' <<< "$out")" "profile rm --yes gone blank ghost"
 echo
 
 printf '\033[1m%s\033[0m\n' "$pass passed$([ "$fail" -gt 0 ] && echo ", $fail failed")"

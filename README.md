@@ -88,6 +88,9 @@ nothing: when there is none, or it is another ferry cluster's.
 | use a local image | `kind load docker-image x` | `minikube image load x` | `ferry image load x` |
 | build one, with no Docker | — | `minikube image build` | `ferry image build -t x .` |
 | list and remove images | `crictl` in the node | `minikube image ls`, `minikube image rm x` | `ferry image ls`, `ferry image rm x`, `ferry image prune -a` |
+| tag, export, pre-pull | — | `minikube image tag`, `image save`, `image pull` | `ferry image tag a b`, `ferry image save -o x.tar x`, `ferry image pull x` |
+| what is using the disk | — | — | `ferry system df`, then `ferry system prune` |
+| delete clusters left empty | — | — | `ferry profile prune` |
 | turn on an addon | — | `minikube addons enable x` | `ferry addons enable x` |
 | reach a LoadBalancer | extra port mappings | `minikube tunnel` | nothing to do: it is on `localhost` and the LAN |
 | more nodes | config file | `minikube node add` | `ferry node add x`, or another Mac with `ferry join` |
@@ -201,13 +204,32 @@ does not have to be installed, let alone running.
 
 A tag per build adds up, and the kubelet collects images only once the disk is
 85% full. `ferry image ls` shows what every node on this Mac holds, each image's
-size and the pods using it. `ferry image rm x` removes an image from every node on this Mac
-and from `ferry-registry`. `ferry image prune` gives back disk that no image
+size and the pods using it, and what each machine's kubelet reports. `ferry image rm x`
+removes an image from every node on this Mac, every machine and `ferry-registry`.
+A machine has no SSH, so it is reached from a short-lived pod on it that runs
+the machine's own `ctr`. `ferry image prune` gives back disk that no image
 needs, and `-a` also removes every image nothing in the cluster references: no
 pod on any node or machine, and no workload template (a Deployment's old
 revisions, kept for rollback, do not count). Both ask the API server what is
 referenced, and refuse when it does not answer, so neither removes an image a
 machine is still running.
+
+`ferry image tag a b` names an image again on every node, and in ferry-registry
+when that holds `a` (machines pull from it; otherwise an older `b` there is
+removed and ferry says machines do not get it), `ferry image
+save -o x.tar x` writes an OCI archive any of `ferry image load`, `docker load`
+and `skopeo` reads, and `ferry image pull x` pulls onto every node before a pod
+asks. `ferry image cache` shows the builder's cache and `ferry image cache
+prune` clears it without stopping the builder.
+
+Images are one part of the disk a cluster uses. `ferry system df` adds up the
+rest (ferry-registry, machines' disks, build cache, volumes, pod data,
+Kubernetes versions, logs, and profiles with no cluster left in them) and what
+each prune command would give back. `ferry system prune` clears images with no
+name, image data nothing refers to, build cache unused for a day and
+Kubernetes versions no cluster uses; `-a` also takes every image the cluster
+does not reference and all build cache. `ferry profile prune` deletes the
+profiles that `ferry down --purge` left empty.
 
 The builder speaks mutual TLS, because it has to listen on the pod's real
 address, the only path the Mac has to it, and that address is on a network
