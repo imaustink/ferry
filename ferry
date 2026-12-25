@@ -6391,7 +6391,7 @@ cmd_image_prune() {
   while IFS= read -r ref; do [ -n "$ref" ] && normalized+="$(ferry_normalize_ref "$ref")"$'\n'; done <<< "$keep"
   while IFS= read -r node; do
     [ -n "$node" ] || continue
-    listing="$(ferry_machine_images "$node" 2>/dev/null)" || { bad "could not list the images on machine $node"; status=1; continue; }
+    listing="$(ferry_machine_images "$node")" || { bad "could not list the images on machine $node"; status=1; continue; }
     pick="$(ferry_machine_select_prune "$([ -n "$all" ] && echo 1 || echo 0)" "$normalized" "$listing")"
     [ -n "$pick" ] || continue
     local -a mrefs=(); local label
