@@ -311,10 +311,21 @@ func machineConfiguration(
         FileHandle.standardError.write(Data(
             "warning: not sharing \(volumesDir) with \(nodeName): missing, or has a space in its path\n".utf8))
     }
+    // The disk a Machine's spec.disk asked for, which ferry-machined makes
+    // beside the root disk as a sparse file. It comes after the root and the
+    // configuration disks, and virtio names devices in that order; the guest is
+    // told the name rather than left to count, since the configuration disk is
+    // not always there. Absent on a machine that asked for no size.
+    let dataDisk = disk + ".data.ext4"
+    let hasConfig = ProcessInfo.processInfo.environment["FERRY_NODE_NO_CONFIG"] == nil
+    let hasData = FileManager.default.fileExists(atPath: dataDisk)
+    if hasData {
+        arguments.append("ferry.data=vd\(hasConfig ? "c" : "b")")
+    }
     boot.commandLine = arguments.joined(separator: " ")
     config.bootLoader = boot
 
-    // vda is the node, vdb is its configuration.
+    // vda is the node, vdb is its configuration, vdc its data disk if any.
     // The two-argument initializer defaults synchronizationMode to .full, which
     // turns every fsync in the guest into a full host barrier. containerd's
     // metadata store is bbolt -- a single writer that fsyncs each transaction --
@@ -344,10 +355,18 @@ func machineConfiguration(
         url: URL(filePath: disk), readOnly: false,
         cachingMode: .automatic, synchronizationMode: sync)
     config.storageDevices = [VZVirtioBlockDeviceConfiguration(attachment: rootAttachment)]
-    if ProcessInfo.processInfo.environment["FERRY_NODE_NO_CONFIG"] == nil {
+    if hasConfig {
         let configAttachment = try VZDiskImageStorageDeviceAttachment(
             url: URL(filePath: configDisk), readOnly: true)
         config.storageDevices.append(VZVirtioBlockDeviceConfiguration(attachment: configAttachment))
+    }
+    if hasData {
+        // The same barrier as the root disk: containerd's metadata and the
+        // kubelet's state live here once it is mounted.
+        let dataAttachment = try VZDiskImageStorageDeviceAttachment(
+            url: URL(filePath: dataDisk), readOnly: false,
+            cachingMode: .automatic, synchronizationMode: sync)
+        config.storageDevices.append(VZVirtioBlockDeviceConfiguration(attachment: dataAttachment))
     }
     // eth0 is vmnet: the internet, the Mac, the API server, and pod traffic to
     // every other machine on this network.

@@ -34,6 +34,7 @@ spec:
       additionalPrinterColumns:
         - {name: CPUs, type: string, jsonPath: .spec.cpus.max}
         - {name: MemoryGi, type: string, jsonPath: .spec.memoryGi.max}
+        - {name: DiskGi, type: string, jsonPath: .spec.diskGi}
         - {name: Age, type: date, jsonPath: .metadata.creationTimestamp}
       schema:
         openAPIV3Schema:
@@ -77,6 +78,15 @@ spec:
                   properties:
                     cpus: {type: integer, minimum: 1}
                     memoryGi: {type: integer, minimum: 1}
+                diskGi:
+                  type: integer
+                  minimum: 1
+                  description: >-
+                    Size of every machine's data disk, in GiB: a second,
+                    sparse disk for the node's images, containers and pod
+                    storage, so the Mac pays only for what a node writes. Empty
+                    keeps them on the root disk, the node image's size.
+                    machineDiskGi in ferry's config.
                 maxPods:
                   type: integer
                   description: >-

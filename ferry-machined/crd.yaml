@@ -61,12 +61,13 @@ spec:
                 disk:
                   type: string
                   description: >-
-                    Quantity, e.g. 8Gi. Must match the size of the image this
-                    machine clones: that filesystem is built without
-                    resize_inode and cannot be grown in place, so a disagreeing
-                    size is refused rather than ignored. Omit this to take the
-                    image's size; to change it, build an image with
-                    `ferry-node build --size-gib` and set spec.image.
+                    Quantity, e.g. 40Gi: a disk of this size for the node's
+                    images, containers and pod storage, beside the root disk
+                    the image is cloned to. Sparse, so the Mac pays only for
+                    what the node writes; the node formats it at first boot,
+                    and it is what the node reports as ephemeral-storage. Omit
+                    it to keep everything on the root disk, which is the
+                    image's size (8Gi). Fixed for the life of the machine.
                 image:
                   type: string
                   description: >-
