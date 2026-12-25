@@ -158,8 +158,9 @@ if [ -n "$DATA" ]; then
   if ! blkid "/dev/$DATA" >/dev/null 2>&1; then
     # Lazy: the inode tables and journal are zeroed in the background by the
     # kernel rather than written now, which on a sparse file would also cost
-    # the Mac the whole disk's worth of zeroes.
-    mkfs.ext4 -q -L ferry-data -E lazy_itable_init=1,lazy_journal_init=1 "/dev/$DATA" \
+    # the Mac the whole disk's worth of zeroes. -m 0: the 5% ext4 keeps for
+    # root is no use here, and the kubelet counts it as space already used.
+    mkfs.ext4 -q -m 0 -L ferry-data -E lazy_itable_init=1,lazy_journal_init=1 "/dev/$DATA" \
       || log "could not format /dev/$DATA"
   fi
   mkdir -p /var/lib/ferry-data

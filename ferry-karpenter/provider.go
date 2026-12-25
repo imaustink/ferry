@@ -129,6 +129,7 @@ func (p *Provider) GetInstanceTypes(ctx context.Context, _ *karpv1.NodePool) ([]
 			}},
 			Overhead: &cloudprovider.InstanceTypeOverhead{
 				KubeReserved:      kubeReserved(s),
+				SystemReserved:    p.filesystemOverhead(),
 				EvictionThreshold: p.evictionThreshold(),
 			},
 		})
@@ -155,6 +156,21 @@ func (p *Provider) capacity(s shape) corev1.ResourceList {
 		r[corev1.ResourceEphemeralStorage] = *resource.NewQuantity(d, resource.BinarySI)
 	}
 	return r
+}
+
+// filesystemOverhead is what ext4 keeps of a disk for its own inode tables and
+// journal, which the node does not report as ephemeral storage. Left out, a pod
+// asking for nearly the whole disk gets a machine it does not fit on, and then
+// another. mkfs.ext4 took 50 MiB of 1 GiB, 228 of 8, 946 of 40 and 9324 of 512;
+// this is a little over all of them, since erring the other way is what loops.
+func (p *Provider) filesystemOverhead() corev1.ResourceList {
+	d := p.diskBytes()
+	if d == 0 {
+		return nil
+	}
+	return corev1.ResourceList{
+		corev1.ResourceEphemeralStorage: *resource.NewQuantity(d/32+48*mebibyte, resource.BinarySI),
+	}
 }
 
 // evictionThreshold is the kubelet's nodefs.available on a machine (init.sh in

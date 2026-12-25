@@ -219,6 +219,7 @@ func (c *controller) create(ctx context.Context, item *unstructured.Unstructured
 	// blank -- the node formats it at first boot and keeps containerd and the
 	// kubelet on it. ferry-node attaches it when it is there.
 	if err := makeDataDisk(dataDiskPath(name), diskGiB); err != nil {
+		_ = c.setStatus(ctx, item, map[string]any{"phase": "Failed", "message": err.Error()})
 		return err
 	}
 

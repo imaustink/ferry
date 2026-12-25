@@ -377,7 +377,8 @@ formats it at first boot and reports it as its `ephemeral-storage`, and
 Karpenter offers it, so a pod that requests more than the root disk holds gets
 a machine with room for it. Unset, all of that shares the root disk, which is
 the node image's 8 GiB. A machine declared by hand asks with `spec.disk`.
-Changing it replaces provisioned machines, the way a changed node image does.
+Changing it replaces provisioned machines, the way a changed node image does;
+unsetting it leaves the ones already made as they are.
 
 **`hostPathRoots`** is the Mac directories a pod may mount with `hostPath`,
 separated by `:`, and by default there are none. A pod's mounts are virtiofs

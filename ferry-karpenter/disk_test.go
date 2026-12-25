@@ -58,6 +58,27 @@ func TestShapesAdvertiseTheDisk(t *testing.T) {
 	}
 }
 
+// What ext4 keeps for itself, as mkfs.ext4 1.47 with init.sh's options measured
+// it, has to be inside what the shapes hold back: a pod that fits the shape and
+// not the node is given one machine after another.
+func TestShapesHoldBackTheFilesystemsShare(t *testing.T) {
+	p := providerWith("")
+	if p.filesystemOverhead() != nil {
+		t.Error("held back storage with no disk size known")
+	}
+	for gi, mib := range map[int64]int64{1: 50, 2: 102, 4: 144, 8: 228, 16: 429, 20: 493, 32: 818, 40: 946, 64: 1592, 128: 3140, 256: 5197, 512: 9324} {
+		p.nodeClass.Spec.DiskGi = gi
+		types, err := p.GetInstanceTypes(context.Background(), nil)
+		if err != nil || len(types) == 0 {
+			t.Fatalf("instance types: %d, %v", len(types), err)
+		}
+		got := types[0].Allocatable()[corev1.ResourceEphemeralStorage]
+		if node := (gi*1024 - mib - 500) * mebibyte; got.Value() > node {
+			t.Errorf("%dGi: shape offers %d bytes, the node %d", gi, got.Value(), node)
+		}
+	}
+}
+
 func TestDiskSizeComesFromTheEnvironment(t *testing.T) {
 	t.Setenv("FERRY_MACHINE_DISK_GI", "64")
 	if got := configFromEnv().nodeClass().Spec.DiskGi; got != 64 {
