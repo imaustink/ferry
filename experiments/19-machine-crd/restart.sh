@@ -7,8 +7,8 @@
 # cloning the image over it, and minting a fresh bootstrap token. The finalizer
 # exists so a VM outlives control-plane churn; this checks the other half.
 #
-# It also checks spec.disk, which used to be parsed, logged and ignored, and is
-# now refused when the image cannot deliver it.
+# It also checks spec.disk, which makes a data disk beside the root and takes it
+# away again with the machine.
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
@@ -82,35 +82,25 @@ sleep 3
 start_machined machined.log
 sleep 2
 
-echo "==> a disk size the image cannot deliver"
+echo "==> a machine with a data disk"
 kubectl apply -f - >/dev/null <<YAML
 apiVersion: ferry.dev/v1alpha1
 kind: Machine
 metadata:
-  name: worker-bad
+  name: worker-disk
 spec:
   cpus: 2
   memory: 2Gi
   disk: ${DISK_GI}Gi
 YAML
-phase=""
-for _ in $(seq 1 30); do
-  phase=$(kubectl get machine worker-bad -o jsonpath='{.status.phase}' 2>/dev/null)
-  [ "$phase" = Failed ] && break
-  sleep 1
-done
-[ "$phase" = Failed ] \
-  && check "a spec.disk the image cannot deliver is refused" pass \
-  || check "a spec.disk the image cannot deliver is refused (phase '${phase:-none}')" fail
-msg=$(kubectl get machine worker-bad -o jsonpath='{.status.message}' 2>/dev/null)
-case "$msg" in
-  *"cannot be resized in place"*) check "and it says how to get the size asked for" pass ;;
-  *) check "and it says how to get the size asked for (said '${msg:-nothing}')" fail ;;
-esac
-# Refused before anything is created, so there is nothing to clean up.
-[ -f "$STATE/worker-bad.ext4" ] \
-  && check "nothing was cloned for it" fail || check "nothing was cloned for it" pass
-kubectl delete machine worker-bad --wait=true --timeout=60s >/dev/null 2>&1
+data="$STATE/worker-disk.ext4.data.ext4"
+for _ in $(seq 1 30); do [ -f "$data" ] && break; sleep 1; done
+[ "$(stat -f %z "$data" 2>/dev/null)" = $((DISK_GI * 1024 * 1024 * 1024)) ] \
+  && check "spec.disk makes a data disk of that size" pass \
+  || check "spec.disk makes a data disk of that size" fail
+kubectl delete machine worker-disk --wait=true --timeout=60s >/dev/null 2>&1
+[ -f "$data" ] \
+  && check "and it goes with the machine" fail || check "and it goes with the machine" pass
 
 echo "==> a machine"
 kubectl apply -f - >/dev/null <<YAML

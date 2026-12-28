@@ -79,6 +79,12 @@ type FerryNodeClassSpec struct {
 	// capacity, the same answer a cloud gives when a zone is full.
 	Limits Limits `json:"limits,omitempty"`
 
+	// DiskGi is the size of every machine's data disk, in GiB: a second,
+	// sparse disk beside the root that holds the node's images, containers and
+	// pod storage, so the Mac pays only for what a node writes. Empty keeps
+	// all of that on the root disk, which is the node image's size.
+	DiskGi int64 `json:"diskGi,omitempty"`
+
 	// MaxPods a machine advertises. A node VM shares one kernel between its
 	// pods, so this is Kubernetes' own default rather than ferry mode 1's
 	// memory-derived number.
