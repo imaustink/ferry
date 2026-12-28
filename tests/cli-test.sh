@@ -344,6 +344,62 @@ for stage in build load; do
 done
 echo
 
+# --- the builder with no cluster ----------------------------------------------
+
+printf '\033[1m%s\033[0m\n' "ferry image build with no cluster starts one builder and queues the image"
+# ferry's own functions, with a stand-in for the ferry-cri that would boot the
+# VM: it counts its starts, takes a moment to answer, and stops on TERM.
+sb="$sandbox/standalone"; mkdir -p "$sb/bin" "$sb/run" "$sb/home"; : > "$sb/kernel"
+cat > "$sb/bin/ferry-cri" <<'STUB'
+#!/bin/bash
+while [ $# -gt 0 ]; do [ "$1" = --builder-address-file ] && addr="$2"; shift; done
+echo start >> "$SB/starts"
+trap 'rm -f "$addr"; exit 0' TERM
+sleep 0.5; echo 127.0.0.1 > "$addr"
+while :; do sleep 0.1; done
+STUB
+chmod +x "$sb/bin/ferry-cri"
+cat > "$sb/harness.sh" <<'HARNESS'
+# usage: harness.sh FERRY COMMAND...
+eval "$(sed -n '/^running()/p; /^ferry_await_exit()/,/^}/p; /^local_builder_addr_file()/,/^image_queue_dir()/p; /^queue_image()/,/^}/p; /^load_queued_images()/,/^}/p' "$1")"
+shift
+here="$SB"; KERNEL="$SB/kernel"; FERRY_RUN="$SB/run"; FERRY_HOME="$SB/home"
+FERRY_BUILDER_CPUS=1; FERRY_BUILDER_MEMORY_GIB=1; FERRY_BUILDER_IDLE_MINUTES=30
+FERRY_BUILDER_SUBNET=192.168.70.1/24; FERRY_BUILDKIT_IMAGE=stub
+ok() { echo "ok: $*"; }; bad() { echo "bad: $*"; }; warn() { echo "warn: $*"; }
+ferry_builder_pki() { :; }; ferry_builder_pki_dir() { :; }; ferry_buildctl_tls() { echo --stub; }
+host_resolvers() { echo 1.1.1.1; }; buildctl() { :; }
+cmd_image_load() { cat "$1" >> "$SB/loaded"; }
+"$@"
+HARNESS
+sbx() { SB="$sb" bash "$sb/harness.sh" "$repo/ferry" "$@"; }
+sbx local_builder_up >/dev/null & sb_a=$!
+sbx local_builder_up >/dev/null & sb_b=$!
+wait "$sb_a"; sb_a=$?; wait "$sb_b"; sb_b=$?
+is "two builds begun together both get a builder" "$sb_a $sb_b" "0 0"
+is "  and it is the same one, started once" "$(grep -c start "$sb/starts")" 1
+[ ! -e "$sb/run/ferry-builder.lock" ] && ok "  and no lock is left behind" || bad "  a lock was left behind"
+sb_pid="$(cat "$sb/run/ferry-builder.pid")"
+sbx local_builder_stop
+kill -0 "$sb_pid" 2>/dev/null && bad "stopping it leaves it running" || ok "stopping it stops it"
+echo 999999 > "$sb/run/ferry-builder.lock"
+sbx local_builder_up >/dev/null; is "a lock whose build was killed is taken over" "$?" 0
+sbx local_builder_stop
+
+for sb_i in "a/b:c one" "a_b:c two" "a/b:c three"; do
+  printf '%s\n' "${sb_i#* }" > "$sb/tar"; sbx queue_image "${sb_i% *}" "$sb/tar"
+done
+: > "$sb/home/image-queue/half.partial"
+is "tags alike as file names wait apart, and a rebuild replaces its own" \
+  "$(ls "$sb"/home/image-queue/*.tar | wc -l | tr -d ' ')" 2
+sbx load_queued_images >/dev/null
+is "  and both load, the rebuilt one as last built" "$(sort "$sb/loaded" | tr '\n' ' ')" "three two "
+is "  and none is left waiting" "$(ls "$sb"/home/image-queue/*.tar 2>/dev/null)" ""
+contains "ferry down stops that builder" "$(sed -n '/^cmd_down()/,/^}/p' "$repo/ferry")" "local_builder_stop"
+contains "  and so does removing the profile, before its pid file goes" \
+  "$(sed -n '/^cmd_profile_remove_self()/,/rm -rf/p' "$repo/ferry")" "local_builder_stop"
+echo
+
 # --- NetworkPolicy on a kernel without nf_tables ------------------------------
 
 printf '\033[1m%s\033[0m\n' "NetworkPolicies are only called enforced where they can be"

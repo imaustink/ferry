@@ -5515,7 +5515,25 @@ local_builder_stop() {
   rm -f "$FERRY_RUN/ferry-builder.pid" "$(local_builder_addr_file)"
 }
 
+# One start at a time. Two builds begun together would each find no builder
+# answering, and the second would stop the one the first was still starting.
+# shlock (macOS's own) records this process, so a lock whose holder was killed
+# is taken over rather than waited out.
 local_builder_up() {
+  if local_builder_answers; then return 0; fi
+  local lock="$FERRY_RUN/ferry-builder.lock" i=0 rc=0
+  mkdir -p "$FERRY_RUN"
+  until shlock -f "$lock" -p $$; do
+    i=$((i + 1))
+    [ "$i" -lt 3000 ] || { bad "another build has been starting the builder for too long; see $FERRY_RUN/logs/ferry-builder.log"; return 1; }
+    sleep 0.1
+  done
+  local_builder_start || rc=$?
+  rm -f "$lock"
+  return "$rc"
+}
+
+local_builder_start() {
   if local_builder_answers; then return 0; fi
   local_builder_stop >/dev/null 2>&1
 
@@ -5568,13 +5586,27 @@ local_builder_up() {
 # wants it, and a build is never lost to the cluster having been stopped.
 image_queue_dir() { echo "$FERRY_HOME/image-queue"; }
 
+# Named for the tag, so a rebuild of the same tag replaces the one waiting,
+# which is what a person rebuilding means. The checksum keeps apart tags that
+# are the same once made into a file name: a/b:c and a_b:c. Copied beside its
+# place and renamed into it, so 'ferry up' never finds half a tarball.
+queue_image() { # tag tarball
+  local dir name; dir="$(image_queue_dir)"
+  name="$(printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_')-$(printf '%s' "$1" | cksum | cut -d' ' -f1)"
+  mkdir -p "$dir" || return 1
+  cp "$2" "$dir/$name.partial" && mv -f "$dir/$name.partial" "$dir/$name.tar" && return 0
+  rm -f "$dir/$name.partial"
+  return 1
+}
+
 load_queued_images() {
   local dir; dir="$(image_queue_dir)"
   [ -d "$dir" ] || return 0
   local tar
   for tar in "$dir"/*.tar; do
     [ -f "$tar" ] || continue
-    cmd_image_load "$tar" >/dev/null 2>&1 \
+    # In a subshell for its traps, as in cmd_image_build.
+    ( trap 'exit 143' TERM; cmd_image_load "$tar" ) >/dev/null 2>&1 \
       && ok "loaded an image built while ferry was down" \
       || warn "could not load $(basename "$tar") from the image queue; build it again"
     # Gone either way: one that would not load will not load next time
@@ -5582,6 +5614,8 @@ load_queued_images() {
     # which a rebuild brings back.
     rm -f "$tar"
   done
+  # What an interrupted build left of its copy.
+  rm -f "$dir"/*.partial
   rmdir "$dir" 2>/dev/null || true
 }
 
@@ -5671,7 +5705,8 @@ cmd_image_build() {
         fi
         return 0 ;;
       --stop)
-        local_builder_stop && ok "builder stopped (no cluster)"
+        if local_builder_stop; then ok "builder stopped (no cluster)"
+        elif [ ! -S "$FERRY_EXEC_SOCK" ]; then ok "no builder is running"; fi
         [ -S "$FERRY_EXEC_SOCK" ] || return 0
         ferry_kubectl delete pod "$FERRY_BUILDER_POD" --ignore-not-found >/dev/null 2>&1
         ferry_kubectl delete networkpolicy "$FERRY_BUILDER_POD" --ignore-not-found >/dev/null 2>&1
@@ -5680,7 +5715,6 @@ cmd_image_build() {
         # anyone's memory of it. The Mac's copy under $FERRY_HOME/pki/builder
         # stays, so the next build reuses the same CA rather than reissuing.
         ferry_kubectl delete secret "$FERRY_BUILDER_POD-tls" --ignore-not-found >/dev/null 2>&1
-        local_builder_stop >/dev/null 2>&1
         ok "builder stopped"
         return 0 ;;
       -t|--tag)
@@ -5889,11 +5923,7 @@ cmd_image_build() {
   fi
 
   if [ -n "$standalone" ]; then
-    local queue; queue="$(image_queue_dir)"
-    mkdir -p "$queue"
-    # Named for the tag only to be readable: a rebuild of the same tag
-    # replaces the one waiting, which is what a person rebuilding means.
-    cp "$layout" "$queue/$(printf '%s' "$tag" | tr -c 'A-Za-z0-9._-' '_').tar" \
+    queue_image "$tag" "$layout" \
       || { bad "built, but could not queue it for the cluster"; return 1; }
     ok "built $tag"
     [ -n "$export_path" ] && echo "    tar: $export_path"
@@ -6590,6 +6620,8 @@ cmd_profile_remove_self() {
     bad "$PROFILE is running; stop it first: ferry -p $PROFILE down"
     return 1
   fi
+  # Before its pid file goes, or its VM is left with nothing that can stop it.
+  local_builder_stop >/dev/null 2>&1
   launchctl bootout "gui/$(id -u)/$(service_label)" 2>/dev/null
   rm -f "$(service_plist)"
   kubeconfig_forget >/dev/null
@@ -6755,6 +6787,10 @@ cmd_down() {
           "/tmp/ferry-str$SUFFIX-$index.sock"
     ok "node $index stopped"
   done
+
+  # The image builder that runs with no cluster is a VM of this profile's too,
+  # and 'ferry uninstall' comes through here.
+  local_builder_stop && ok "image builder stopped"
 
   # Mode 2 first: a machine is a VM holding pods, and it should go down before
   # the control plane it reports to does.
