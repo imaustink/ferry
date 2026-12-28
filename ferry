@@ -2315,6 +2315,10 @@ EOF
     fi
   fi
 
+  load_queued_images
+  # The cluster's builder pod takes over from here.
+  local_builder_stop >/dev/null 2>&1 || true
+
   ferry_note_started_by
   echo
   bold "ferry is up"
@@ -3968,6 +3972,8 @@ EOF
   fi
   # After the certificate, which is what the other Macs' registries check.
   start_registry "$(machines_enabled && echo "$MACHINE_SUBNET")"
+  load_queued_images
+  local_builder_stop >/dev/null 2>&1 || true
 
   echo
   bold "joined as $name"
@@ -5465,6 +5471,154 @@ YAML
   return 1
 }
 
+# The same builder with no cluster.
+#
+# The pod above is buildkitd in a VM of its own, and the cluster's part in it
+# is only to ask ferry-cri for that VM. With nothing up, `ferry-cri builder`
+# makes that request of itself (ferry-cri/Sources/ferry-cri/Builder.swift):
+# the same image, the same certificates, buildctl dialling it the same way --
+# and no API server, kubelet or etcd behind it.
+#
+# On a subnet of its own, so it never holds the one the cluster wants, and
+# with state under FERRY_HOME so the buildkit image and the guest agent are
+# fetched once. It stays up between builds, as the pod does; `ferry image
+# build --stop` ends it, and so does a `ferry up` that brings the cluster's
+# own builder into play. Left alone for FERRY_BUILDER_IDLE_MINUTES it stops
+# itself (0 keeps it up).
+#
+# Its cache outlives it: buildkit's state is a disk under
+# $FERRY_HOME/builder/kubelet, sparse, so it costs what the layers do, and a
+# builder started tomorrow begins with today's layers. `ferry image build
+# --prune` deletes it.
+FERRY_BUILDER_SUBNET="${FERRY_BUILDER_SUBNET:-192.168.70.1/24}"
+FERRY_BUILDER_IDLE_MINUTES="${FERRY_BUILDER_IDLE_MINUTES:-30}"
+local_builder_addr_file() { echo "$FERRY_RUN/ferry-builder.addr"; }
+
+local_builder_ip() {
+  running ferry-builder && [ -f "$(local_builder_addr_file)" ] && cat "$(local_builder_addr_file)"
+}
+
+local_builder_answers() {
+  local ip; ip="$(local_builder_ip)"
+  [ -n "$ip" ] || return 1
+  local tls=(); while IFS= read -r a; do tls+=("$a"); done < <(ferry_buildctl_tls)
+  buildctl --addr "tcp://$ip:1234" "${tls[@]}" debug workers >/dev/null 2>&1
+}
+
+local_builder_stop() {
+  running ferry-builder || { rm -f "$FERRY_RUN/ferry-builder.pid" "$(local_builder_addr_file)"; return 1; }
+  local pid; pid="$(cat "$FERRY_RUN/ferry-builder.pid")"
+  # TERM, so ferry-cri stops the VM and gives the subnet back to vmnet; a
+  # killed one leaves the subnet reserved for a quarter of an hour.
+  kill -TERM "$pid" 2>/dev/null
+  ferry_await_exit "$pid" || kill -KILL "$pid" 2>/dev/null
+  rm -f "$FERRY_RUN/ferry-builder.pid" "$(local_builder_addr_file)"
+}
+
+# One start at a time. Two builds begun together would each find no builder
+# answering, and the second would stop the one the first was still starting.
+# shlock (macOS's own) records this process, so a lock whose holder was killed
+# is taken over rather than waited out.
+local_builder_up() {
+  if local_builder_answers; then return 0; fi
+  local lock="$FERRY_RUN/ferry-builder.lock" i=0 rc=0
+  mkdir -p "$FERRY_RUN"
+  until shlock -f "$lock" -p $$; do
+    i=$((i + 1))
+    [ "$i" -lt 3000 ] || { bad "another build has been starting the builder for too long; see $FERRY_RUN/logs/ferry-builder.log"; return 1; }
+    sleep 0.1
+  done
+  local_builder_start || rc=$?
+  rm -f "$lock"
+  return "$rc"
+}
+
+local_builder_start() {
+  if local_builder_answers; then return 0; fi
+  local_builder_stop >/dev/null 2>&1
+
+  [ -x "$here/bin/ferry-cri" ] || { bad "bin/ferry-cri is missing -- run 'ferry build'"; return 1; }
+  [ -f "$KERNEL" ] || { bad "no kernel at $KERNEL"; return 1; }
+  ferry_builder_pki || { bad "could not issue builder certificates"; return 1; }
+
+  local cpus mem
+  cpus="${FERRY_BUILDER_CPUS:-$(ferry_builder_cpus)}"
+  mem="${FERRY_BUILDER_MEMORY_GIB:-$(ferry_builder_memory_gib)}"
+  mkdir -p "$FERRY_RUN/logs" "$FERRY_HOME/builder"
+  echo "  starting the builder ($cpus cpu, ${mem} GiB; no cluster)"
+  case "$FERRY_BUILDER_IDLE_MINUTES" in
+    ''|*[!0-9]*) bad "FERRY_BUILDER_IDLE_MINUTES must be a whole number of minutes, 0 for never"; return 1 ;;
+  esac
+  rm -f "$(local_builder_addr_file)"
+  "$here/bin/ferry-cri" builder \
+    --state "$FERRY_HOME/builder" --kernel "$KERNEL" \
+    --pod-subnet "$FERRY_BUILDER_SUBNET" \
+    --pod-cpus "$cpus" --pod-memory-mib "$(( mem * 1024 ))" \
+    --builder-image "$FERRY_BUILDKIT_IMAGE" \
+    --builder-certs "$(ferry_builder_pki_dir)" \
+    --builder-address-file "$(local_builder_addr_file)" \
+    --builder-dns "$(host_resolvers)" \
+    --kubelet-root "$FERRY_HOME/builder/kubelet" \
+    --builder-idle-minutes "$FERRY_BUILDER_IDLE_MINUTES" \
+    >"$FERRY_RUN/logs/ferry-builder.log" 2>&1 &
+  echo $! > "$FERRY_RUN/ferry-builder.pid"
+
+  # The first start pulls buildkit and the guest agent, so this waits minutes
+  # rather than seconds; after that it is about one.
+  local i=0
+  while [ "$i" -lt 6000 ]; do
+    local_builder_answers && return 0
+    running ferry-builder || break
+    sleep 0.05
+    i=$((i + 1))
+  done
+  bad "the builder did not come up; see $FERRY_RUN/logs/ferry-builder.log"
+  tail -3 "$FERRY_RUN/logs/ferry-builder.log" 2>/dev/null | sed 's/^/    /'
+  local_builder_stop >/dev/null 2>&1
+  return 1
+}
+
+# Images built while the cluster was down, waiting for it.
+#
+# Their tarballs, named for nothing in particular: the name is inside each one.
+# `ferry up` loads every one through the same path `ferry image load` uses and
+# removes it, so the image is there before the first `kubectl apply` that
+# wants it, and a build is never lost to the cluster having been stopped.
+image_queue_dir() { echo "$FERRY_HOME/image-queue"; }
+
+# Named for the tag, so a rebuild of the same tag replaces the one waiting,
+# which is what a person rebuilding means. The checksum keeps apart tags that
+# are the same once made into a file name: a/b:c and a_b:c. Copied beside its
+# place and renamed into it, so 'ferry up' never finds half a tarball.
+queue_image() { # tag tarball
+  local dir name; dir="$(image_queue_dir)"
+  name="$(printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_')-$(printf '%s' "$1" | cksum | cut -d' ' -f1)"
+  mkdir -p "$dir" || return 1
+  cp "$2" "$dir/$name.partial" && mv -f "$dir/$name.partial" "$dir/$name.tar" && return 0
+  rm -f "$dir/$name.partial"
+  return 1
+}
+
+load_queued_images() {
+  local dir; dir="$(image_queue_dir)"
+  [ -d "$dir" ] || return 0
+  local tar
+  for tar in "$dir"/*.tar; do
+    [ -f "$tar" ] || continue
+    # In a subshell for its traps, as in cmd_image_build.
+    ( trap 'exit 143' TERM; cmd_image_load "$tar" ) >/dev/null 2>&1 \
+      && ok "loaded an image built while ferry was down" \
+      || warn "could not load $(basename "$tar") from the image queue; build it again"
+    # Gone either way: one that would not load will not load next time
+    # either, and a queue that grows forever is worse than one lost image,
+    # which a rebuild brings back.
+    rm -f "$tar"
+  done
+  # What an interrupted build left of its copy.
+  rm -f "$dir"/*.partial
+  rmdir "$dir" 2>/dev/null || true
+}
+
 # A darwin image is FROM macos plus COPY -- the node is the base, nothing to run --
 # so buildkit, which executes build steps on a Linux worker, cannot make one. bin/ferry-mkimage
 # writes the OCI layout directly from the same Dockerfile subset, and, if the
@@ -5539,7 +5693,21 @@ cmd_image_build() {
 
   while [ $# -gt 0 ]; do
     case "$1" in
+      --prune)
+        # The standalone builder's cache, which outlives the builder. The
+        # cluster's pod keeps its cache in the pod, so stopping it is its prune.
+        local_builder_stop >/dev/null 2>&1
+        if [ -d "$FERRY_HOME/builder/kubelet" ]; then
+          rm -rf "$FERRY_HOME/builder/kubelet"
+          ok "build cache deleted"
+        else
+          ok "no build cache to delete"
+        fi
+        return 0 ;;
       --stop)
+        if local_builder_stop; then ok "builder stopped (no cluster)"
+        elif [ ! -S "$FERRY_EXEC_SOCK" ]; then ok "no builder is running"; fi
+        [ -S "$FERRY_EXEC_SOCK" ] || return 0
         ferry_kubectl delete pod "$FERRY_BUILDER_POD" --ignore-not-found >/dev/null 2>&1
         ferry_kubectl delete networkpolicy "$FERRY_BUILDER_POD" --ignore-not-found >/dev/null 2>&1
         # The secret goes too: it holds the server key, and leaving it in the
@@ -5578,7 +5746,7 @@ cmd_image_build() {
         echo "                         [--os linux|darwin] [--platform <os/arch>[,...]]"
         echo "                         [--no-cache] [--quiet] [--export <path>] [--no-load]"
         echo "                         [<context>]"
-        echo "       ferry image build --stop"
+        echo "       ferry image build --stop | --prune"
         echo
         echo "  --os darwin    package a macOS image (FROM macos + COPY; RUN runs in a macOS"
         echo "                 VM cloned from the cached golden image, if the Dockerfile has one)."
@@ -5596,6 +5764,11 @@ cmd_image_build() {
         echo "                 image store (kernel/build-kernel.sh, ferry node-image)."
         echo "  --no-load      skip loading the image into this cluster's store; only useful"
         echo "                 with --export, for a build whose result is not meant to run here"
+        echo
+        echo "  No cluster needs to be up. Without one the builder runs on its own, and"
+        echo "  the image loads into the cluster at the next 'ferry up'. That builder"
+        echo "  stops after FERRY_BUILDER_IDLE_MINUTES (30) idle and keeps its cache;"
+        echo "  --stop ends it now, --prune also deletes the cache."
         return 0 ;;
       -*) bad "unknown flag $1"; return 2 ;;
       *)  context="$1"; shift ;;
@@ -5676,7 +5849,11 @@ cmd_image_build() {
     return 2
   fi
 
-  [ -S "$FERRY_EXEC_SOCK" ] || { bad "ferry is not up"; return 1; }
+  # With a cluster up, the builder is its pod. Without one, ferry-cri runs the
+  # same builder on its own (local_builder_up), and an image meant for the
+  # cluster waits in the image queue for the next 'ferry up'.
+  local standalone=""
+  [ -S "$FERRY_EXEC_SOCK" ] || standalone=1
 
   # buildctl is the one thing ferry does not carry. It is small, and it is the
   # same client the rest of the world uses.
@@ -5696,9 +5873,14 @@ cmd_image_build() {
   bold "building $tag${platform_csv:+ for ${platform_csv//,/, }}"
   [ -n "$platform_emulated" ] && \
     echo "  $platform_emulated: RUN steps are emulated in the builder, and several times slower"
-  ferry_builder_up || return 1
-
-  local ip; ip="$(ferry_builder_ip)"
+  local ip
+  if [ -n "$standalone" ]; then
+    local_builder_up || return 1
+    ip="$(local_builder_ip)"
+  else
+    ferry_builder_up || return 1
+    ip="$(ferry_builder_ip)"
+  fi
   local staging; staging="$(mktemp -d "${TMPDIR:-/tmp}/ferry-build.XXXXXX")"
   # shellcheck disable=SC2064
   trap "rm -rf '$staging'; trap - RETURN EXIT" RETURN
@@ -5737,6 +5919,16 @@ cmd_image_build() {
   if [ -n "$no_load" ]; then
     ok "built $tag"
     [ -n "$export_path" ] && echo "    tar: $export_path"
+    return 0
+  fi
+
+  if [ -n "$standalone" ]; then
+    queue_image "$tag" "$layout" \
+      || { bad "built, but could not queue it for the cluster"; return 1; }
+    ok "built $tag"
+    [ -n "$export_path" ] && echo "    tar: $export_path"
+    echo "    ferry is not up, so it loads at the next 'ferry up'"
+    echo "    (or: ferry image load ${export_path:-<tar>} once it is)"
     return 0
   fi
 
@@ -6428,6 +6620,8 @@ cmd_profile_remove_self() {
     bad "$PROFILE is running; stop it first: ferry -p $PROFILE down"
     return 1
   fi
+  # Before its pid file goes, or its VM is left with nothing that can stop it.
+  local_builder_stop >/dev/null 2>&1
   launchctl bootout "gui/$(id -u)/$(service_label)" 2>/dev/null
   rm -f "$(service_plist)"
   kubeconfig_forget >/dev/null
@@ -6593,6 +6787,10 @@ cmd_down() {
           "/tmp/ferry-str$SUFFIX-$index.sock"
     ok "node $index stopped"
   done
+
+  # The image builder that runs with no cluster is a VM of this profile's too,
+  # and 'ferry uninstall' comes through here.
+  local_builder_stop && ok "image builder stopped"
 
   # Mode 2 first: a machine is a VM holding pods, and it should go down before
   # the control plane it reports to does.
