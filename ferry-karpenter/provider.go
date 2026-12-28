@@ -137,6 +137,15 @@ func (p *Provider) GetInstanceTypes(ctx context.Context, _ *karpv1.NodePool) ([]
 	return out, nil
 }
 
+// machineImage is the file machines are cloned from: the NodeClass's image when
+// it names one (FERRY_MACHINE_IMAGE), or the cluster's node disk.
+func machineImage(n *FerryNodeClass, nodeDisk string) string {
+	if n.Spec.Image != "" {
+		return n.Spec.Image
+	}
+	return nodeDisk
+}
+
 // diskBytes is the ephemeral storage every machine is made with: its data
 // disk's size, or the root disk's -- the image's -- when it has none. Zero
 // when neither is known.
@@ -163,6 +172,8 @@ func (p *Provider) capacity(s shape) corev1.ResourceList {
 // asking for nearly the whole disk gets a machine it does not fit on, and then
 // another. mkfs.ext4 took 50 MiB of 1 GiB, 228 of 8, 946 of 40 and 9324 of 512;
 // this is a little over all of them, since erring the other way is what loops.
+// The node image's own ext4 (EXT4Unpacker) keeps less: a node with no data disk
+// reported 8455184384 of 8589934592 bytes, 128 MiB, against the 304 held back.
 func (p *Provider) filesystemOverhead() corev1.ResourceList {
 	d := p.diskBytes()
 	if d == 0 {

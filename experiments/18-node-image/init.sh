@@ -149,7 +149,7 @@ fi
 
 # The disk a Machine's spec.disk asked for, when it did: a sparse file on the
 # Mac, blank until this formats it at first boot. Images, containers and the
-# kubelet's pod directories (emptyDir, logs' sources) all live on it, so it is
+# kubelet's pod directories (emptyDir, container logs) all live on it, so it is
 # the ephemeral storage this node reports -- the kubelet sizes nodefs from the
 # filesystem under /var/lib/kubelet, and imagefs from containerd's. Mounted
 # before either starts, so neither writes a byte to the root disk first.
@@ -165,9 +165,11 @@ if [ -n "$DATA" ]; then
   fi
   mkdir -p /var/lib/ferry-data
   if mount -t ext4 "/dev/$DATA" /var/lib/ferry-data; then
-    for d in containerd kubelet; do
-      mkdir -p "/var/lib/ferry-data/$d" "/var/lib/$d"
-      mount --bind "/var/lib/ferry-data/$d" "/var/lib/$d"
+    # /var/log/pods too: the kubelet counts container logs against nodefs, and
+    # on the root disk they could fill it with nothing noticing.
+    for d in /var/lib/containerd /var/lib/kubelet /var/log/pods; do
+      mkdir -p "/var/lib/ferry-data/${d##*/}" "$d"
+      mount --bind "/var/lib/ferry-data/${d##*/}" "$d"
     done
     log "data disk $(df -h /var/lib/ferry-data | tail -1 | tr -s ' ' | cut -d' ' -f2) on /dev/$DATA for containerd and the kubelet"
   else

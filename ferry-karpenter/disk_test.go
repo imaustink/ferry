@@ -79,6 +79,32 @@ func TestShapesHoldBackTheFilesystemsShare(t *testing.T) {
 	}
 }
 
+// With no data disk the storage is the node image's, whose ext4 is
+// EXT4Unpacker's: 8455184384 bytes is what a node on the 8 GiB image reported.
+func TestShapesHoldBackTheImagesShare(t *testing.T) {
+	p := providerWith("")
+	p.imageBytes = 8 * gibibyte
+	types, err := p.GetInstanceTypes(context.Background(), nil)
+	if err != nil || len(types) == 0 {
+		t.Fatalf("instance types: %d, %v", len(types), err)
+	}
+	got := types[0].Allocatable()[corev1.ResourceEphemeralStorage]
+	if node := int64(8455184384 - 500*mebibyte); got.Value() > node {
+		t.Errorf("shape offers %d bytes, the node %d", got.Value(), node)
+	}
+}
+
+func TestTheImageMachinesAreClonedFrom(t *testing.T) {
+	n := &FerryNodeClass{}
+	if got := machineImage(n, "/node.ext4"); got != "/node.ext4" {
+		t.Errorf("no image named: %q", got)
+	}
+	n.Spec.Image = "/other.ext4"
+	if got := machineImage(n, "/node.ext4"); got != "/other.ext4" {
+		t.Errorf("the NodeClass's image: %q", got)
+	}
+}
+
 func TestDiskSizeComesFromTheEnvironment(t *testing.T) {
 	t.Setenv("FERRY_MACHINE_DISK_GI", "64")
 	if got := configFromEnv().nodeClass().Spec.DiskGi; got != 64 {
